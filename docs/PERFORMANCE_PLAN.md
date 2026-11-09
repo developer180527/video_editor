@@ -304,8 +304,27 @@ Measured and left alone:
   code is under 0.5 %. Arenas would not pay.
 - **File reads**: 0.4 % of a core, from the page cache; the kernel reads
   ahead for sequential files. A larger AVIO buffer would not be measurable.
-- **Importing the decoded IOSurface planes** (≈5 % of process CPU): a
-  texture per frame. Caching per IOSurface would keep VideoToolbox's pool
-  buffers pinned; not done.
+- **Importing the decoded IOSurface planes** was 10.8 % of the main
+  thread (two Metal textures, two wgpu textures, views and a bind group per
+  frame). Now done (same day): the importer keeps the textures it made for
+  each of VideoToolbox's surfaces (3–5 cycle per decoder), made on the
+  IOSurface itself so the pool's buffers are not held; the compositor keeps
+  views and bind group per surface. Import gone from the profile; playing
+  UHD HEVC 17.3 → 16.9 % CPU, 1080p 15.5 → 14.7 %; IOSurface memory flat at
+  67 MB over 70 s of looping. `gpu_import/tests/import.rs`
+  (`*_surfaces_reused_show_each_new_frame`) checks every frame of a moving
+  clip against a memory decode (a cache that mixes surfaces up fails by
+  255 code values).
 - **wgpu on Metal makes a command buffer per pass**; the per-pass driver
   cost (≈10 % of the main thread) is what fewer passes buy back.
+
+iPad Pro M5 (iPadOS 27.2), same round. Instruments still cannot record
+from it, so these are the app's own `VE_PROFILE_FPS` lines (getrusage)
+over `devicectl … --console`, with the bench clips in Documents:
+
+| State | Oct 2026 | Now |
+|---|---|---|
+| Idle · paused UHD HEVC | 0 frames | 0 frames presented (nothing printed: no GPU work) |
+| Playing 1080p H.264 | — | 24–25 frames/s, **10–12 % CPU**, peak 139 MB, 17–18 % of the window repainted |
+| Playing UHD H.264 | — | 24–25 frames/s, **13–14 % CPU**, peak 269 MB |
+| Playing UHD HEVC 10-bit | 24–25 frames/s, 13–16 % CPU, **peak 735 MB** | 24–27 frames/s, **14–15 % CPU**, **peak 350 MB** |

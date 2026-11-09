@@ -516,6 +516,16 @@ fn floats(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|f| f.to_le_bytes()).collect()
 }
 
+struct Imported {
+    luma: wgpu::Texture,
+    luma_view: wgpu::TextureView,
+    chroma_view: wgpu::TextureView,
+    bg: Option<wgpu::BindGroup>,
+}
+
+/// More surfaces than this in one slot: the oldest views are dropped.
+const IMPORTED_KEPT: usize = 32;
+
 struct Planes {
     luma: wgpu::Texture,
     chroma: wgpu::Texture,
@@ -563,6 +573,10 @@ struct Slot {
     quad_buf: Uniform,
     effect_bufs: Vec<Uniform>,
     decode_bg: Option<wgpu::BindGroup>,
+    /// Views and bind group per imported surface: a hardware decoder cycles
+    /// through a small pool of surfaces (the importer hands back the same
+    /// textures for each), so a returning one needs nothing made.
+    imported: Vec<Imported>,
     /// By which texture of the pair is composited.
     quad_bg: [Option<wgpu::BindGroup>; 2],
     /// By effect index, then by source texture.
@@ -633,6 +647,7 @@ impl Slot {
             quad_buf: uniform_buf(device, QUAD_BYTES),
             effect_bufs: Vec::new(),
             decode_bg: None,
+            imported: Vec::new(),
             quad_bg: [None, None],
             effect_bg: Vec::new(),
             mip_bg: [Vec::new(), Vec::new()],
@@ -975,9 +990,21 @@ impl Compositor {
         if matches!(f.data, FrameData::Native(_)) {
             if let Some([luma, chroma]) = self.importer.as_ref().and_then(|imp| imp.import(device, f)) {
                 let deep = luma.format() == wgpu::TextureFormat::R16Unorm;
+                let k = match slot.imported.iter().position(|e| e.luma == luma) {
+                    Some(k) => k,
+                    None => {
+                        if slot.imported.len() >= IMPORTED_KEPT {
+                            slot.imported.remove(0);
+                        }
+                        slot.imported.push(Imported { luma_view: luma.create_view(&Default::default()), chroma_view: chroma.create_view(&Default::default()), luma: luma.clone(), bg: None });
+                        slot.imported.len() - 1
+                    }
+                };
+                let e = &slot.imported[k];
+                let (luma_view, chroma_view, bg) = (e.luma_view.clone(), e.chroma_view.clone(), e.bg.clone());
                 slot.planes = Some(Planes {
-                    luma_view: luma.create_view(&Default::default()),
-                    chroma_view: chroma.create_view(&Default::default()),
+                    luma_view,
+                    chroma_view,
                     luma,
                     chroma,
                     key: (f.width, f.height, deep),
@@ -985,7 +1012,7 @@ impl Compositor {
                     rgba: false,
                     holds: Some(frame.clone()),
                 });
-                slot.decode_bg = None;
+                slot.decode_bg = bg;
                 return true;
             }
         }
@@ -1367,7 +1394,14 @@ impl Compositor {
                     } else {
                         self.bind(device, &self.decode_layout, &s.decode_buf.buf, &[&p.luma_view, &p.chroma_view])
                     };
-                    self.slots[i].decode_bg = Some(bg);
+                    // Kept with an imported surface's views, for its return.
+                    let s = &mut self.slots[i];
+                    if let Some(p) = s.planes.as_ref().filter(|p| p.imported) {
+                        if let Some(e) = s.imported.iter_mut().find(|e| e.luma == p.luma) {
+                            e.bg = Some(bg.clone());
+                        }
+                    }
+                    s.decode_bg = Some(bg);
                 }
                 let s = &self.slots[i];
                 let mut pass = begin(enc, &first, Some(wgpu::Color::TRANSPARENT));

@@ -83,3 +83,75 @@ fn nv12_imports_like_memory() {
 fn p010_imports_like_memory() {
     check("import_hevc10.mp4", &["-c:v", "hevc_videotoolbox", "-profile:v", "main10", "-pix_fmt", "p010le", "-tag:v", "hvc1"]);
 }
+
+fn moving(name: &str, args: &[&str]) -> Option<Resolved> {
+    let p = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let ok = Command::new("ffmpeg")
+        .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=25:duration=3"])
+        .args(args)
+        .arg(&p)
+        .status()
+        .is_ok_and(|s| s.success());
+    ok.then(|| Resolved { path: Some(p), guard: Box::new(()) })
+}
+
+/// The importer keeps the textures it made for each of the decoder's
+/// surfaces and hands them out again when the surface comes back with a
+/// new frame. Every frame of a moving clip, through one compositor and one
+/// importer, must still match the same frame decoded to memory — a stale
+/// picture (last round's frame on a reused surface) would not.
+fn check_reuse(name: &str, args: &[&str]) {
+    let Some(r) = moving(name, args) else { return eprintln!("skipped: no ffmpeg CLI / encoder for {name}") };
+    let Some(dev) = gpu() else { return eprintln!("skipped: no GPU") };
+    let (device, queue) = &dev;
+    let mut native = VideoDec::open_with(&r, true, true).unwrap();
+    let mut memory = VideoDec::open_with(&r, true, false).unwrap();
+    let importer = gpu_import::importer().expect("an importer here");
+    let mut cached = Compositor::new(device);
+    cached.set_importer(Some(importer.clone()));
+    let mut plain = Compositor::new(device);
+    let mut seen: Vec<wgpu::Texture> = Vec::new();
+    let (mut frames, mut reused, mut previous) = (0, 0, None::<Vec<u8>>);
+    let draw = |c: &mut Compositor, frame: Arc<VideoFrame>| {
+        let (w, h) = (frame.width, frame.height);
+        let motion = Motion { position: [w as f32 / 2.0, h as f32 / 2.0], scale: 100.0, rotation: 0.0, anchor: [w as f32 / 2.0, h as f32 / 2.0], crop: [0.0; 4] };
+        let plan = FramePlan { time: Time::ZERO, width: w, height: h, layers: vec![], proxies: false };
+        c.render(device, queue, &plan, &[RenderLayer::of_frame(frame, motion, 1.0)], (w, h), WorkingSpace::AcesCg);
+        assert!(c.errors.is_empty(), "{:?}", c.errors);
+        c.read_output(device, queue).unwrap().2
+    };
+    while let (Some(n), Some(m)) = (native.next_frame().unwrap(), memory.next_frame().unwrap()) {
+        if !matches!(n.data, FrameData::Native(_)) {
+            return eprintln!("skipped: {name} was not hardware-decoded here");
+        }
+        let n = Arc::new(n);
+        let [luma, _] = importer.import(device, &n).expect("imported");
+        if seen.contains(&luma) {
+            reused += 1;
+        } else {
+            seen.push(luma);
+        }
+        let got = draw(&mut cached, n);
+        let want = draw(&mut plain, Arc::new(m));
+        let worst = got.iter().zip(&want).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        assert!(worst <= 1, "{name}: frame {frames} differs from memory decode by up to {worst}");
+        if let Some(p) = &previous {
+            assert!(p != &want, "{name}: frame {frames} is the same picture as the one before; the test needs motion");
+        }
+        previous = Some(want);
+        frames += 1;
+    }
+    assert!(frames >= 70, "{name}: only {frames} frames");
+    assert!(reused > frames / 2, "{name}: surfaces reused for only {reused} of {frames} frames ({} surfaces)", seen.len());
+    eprintln!("{name}: {frames} frames, {} surfaces, {reused} reused", seen.len());
+}
+
+#[test]
+fn nv12_surfaces_reused_show_each_new_frame() {
+    check_reuse("reuse_h264.mp4", &["-c:v", "h264_videotoolbox", "-pix_fmt", "nv12"]);
+}
+
+#[test]
+fn p010_surfaces_reused_show_each_new_frame() {
+    check_reuse("reuse_hevc10.mp4", &["-c:v", "hevc_videotoolbox", "-profile:v", "main10", "-pix_fmt", "p010le", "-tag:v", "hvc1"]);
+}
