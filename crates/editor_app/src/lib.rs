@@ -308,12 +308,14 @@ pub fn profile_setup(engine: &mut Engine) {
     }
 }
 
-pub fn run(engine: Engine, touch: bool) {
+/// `icon_png`: the windows' icon where the OS takes one from the app
+/// (Windows, Linux); Apple platforms use the bundle's.
+pub fn run(engine: Engine, touch: bool, icon_png: Option<&'static [u8]>) {
     let store = Store(engine.platform().storage.clone());
     let settings = store.read(SETTINGS_FILE).and_then(|t| ve_ui::Settings::from_toml(&t)).unwrap_or_default();
     let layout = settings.restore_layout.then(|| store.read(LAYOUT_FILE)).flatten();
     let window = layout.as_ref().and_then(|_| store.read(WINDOW_FILE)).and_then(|t| toml::from_str::<SavedWindow>(&t).ok());
-    let mut cfg = ShellConfig { theme: ve_ui::theme(), ..ShellConfig::default() };
+    let mut cfg = ShellConfig { theme: ve_ui::theme(), icon_png, ..ShellConfig::default() };
     if let Some(w) = &window {
         cfg.size = Vec2::new(w.width.max(640.0), w.height.max(400.0));
         cfg.position = w.x.zip(w.y);

@@ -15,6 +15,7 @@ wgpu.workspace = true
 winit.workspace = true
 pollster.workspace = true
 bytemuck = "1"
+png = "0.18"
 
 [target.'cfg(target_os = "ios")'.dependencies]
 objc2.workspace = true

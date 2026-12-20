@@ -4,6 +4,12 @@
 use std::sync::Arc;
 use ve_engine::Engine;
 
+/// Windows and Linux show it on the windows; macOS uses the bundle's.
+#[cfg(not(target_os = "macos"))]
+const WINDOW_ICON: Option<&[u8]> = Some(include_bytes!("../icons/video-editor-256.png"));
+#[cfg(target_os = "macos")]
+const WINDOW_ICON: Option<&[u8]> = None;
+
 fn main() {
     let media = Arc::new(media_ffmpeg::Ffmpeg::new());
     let mut engine = Engine::new(platform_desktop::platform(media, ve_builtins::linked()));
@@ -21,5 +27,5 @@ fn main() {
         }
     }
     editor_app::profile_setup(&mut engine);
-    editor_app::run(engine, false);
+    editor_app::run(engine, false, WINDOW_ICON);
 }

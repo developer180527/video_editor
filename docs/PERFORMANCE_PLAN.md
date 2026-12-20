@@ -328,3 +328,30 @@ over `devicectl … --console`, with the bench clips in Documents:
 | Playing 1080p H.264 | — | 24–25 frames/s, **10–12 % CPU**, peak 139 MB, 17–18 % of the window repainted |
 | Playing UHD H.264 | — | 24–25 frames/s, **13–14 % CPU**, peak 269 MB |
 | Playing UHD HEVC 10-bit | 24–25 frames/s, 13–16 % CPU, **peak 735 MB** | 24–27 frames/s, **14–15 % CPU**, **peak 350 MB** |
+
+iPad again with the IOSurface texture cache (35 s per clip, median CPU):
+
+| Playing | Without the cache | With it |
+|---|---|---|
+| 1080p H.264 | 10–12 % | **11 %** (9–13) |
+| UHD H.264 | 13–14 % | **11 %** (10–13) |
+| UHD HEVC 10-bit | 14–15 % | **13 %** (11–14) |
+
+Frames 24–27/s and peak memory (139 / 276 / 351 MB) unchanged.
+
+libgui's instance upload (12 % of the main thread while playing): 45 % of
+it is the kernel making a fresh staging buffer per `write_buffer`, 16 % the
+copy. Tried uploading through wgpu's `StagingBelt` (reused, mapped buffers,
+copied in the frame's encoder): upload gone from the profile and 0.4 points
+less CPU, but the belt's re-mapping added wakeups (Metal's threads and the
+main thread ran ~100 more times a second) and process energy was the same
+(27.3 vs 27.3 mW over three A/B rounds) — dropped. Kept: globals and
+instances are not uploaded when they equal what the GPU holds (frames
+rebuilt for a hover that changed nothing).
+
+Where the wakeups are now (System Trace, playing UHD HEVC): ~2,700 thread
+runs a second, ~2,000 of them Metal's own dispatch threads (submission and
+completion for ~150 command buffers a second), ~350 the decoder's
+VideoToolbox round trips, ~170 the main thread, 48 the audio I/O thread.
+Only ~47 a second wake an idle core (interrupt wakeups); the rest run on a
+core already awake.

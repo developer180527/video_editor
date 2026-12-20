@@ -17,5 +17,6 @@ app="target/ios/${1:-sim}/VideoEditor.app"
 rm -rf "$app" && mkdir -p "$app"
 cp "target/$triple/release/VideoEditor" "$app/"
 cp apps/editor_ios/ios/Info.plist "$app/"
+scripts/app_icon.sh ipad "$app" "$app/Info.plist"
 codesign --force --sign - "$app" >/dev/null 2>&1
 echo "$app"

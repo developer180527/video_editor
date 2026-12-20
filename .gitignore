@@ -5,3 +5,6 @@
 /third_party/*
 !/third_party/PINS
 !/third_party/README.md
+# A global "Icon?" rule (for macOS's Icon\r files) also matches these folders.
+!/Icons/
+!/apps/editor_desktop/icons/

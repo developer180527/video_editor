@@ -250,6 +250,9 @@ pub struct ShellConfig {
     pub maximized: bool,
     pub theme: Theme,
     pub font: &'static [u8],
+    /// The windows' icon, a PNG (Windows and Linux: title bar, taskbar,
+    /// switcher). macOS and iPadOS take the bundle's icon instead.
+    pub icon_png: Option<&'static [u8]>,
 }
 
 impl Default for ShellConfig {
@@ -261,6 +264,7 @@ impl Default for ShellConfig {
             maximized: false,
             theme: Theme::dark(),
             font: DEFAULT_FONT,
+            icon_png: None,
         }
     }
 }
@@ -402,6 +406,20 @@ fn scale_of(w: &Window) -> f32 {
 }
 
 /// Top-left of the window's content in screen px: the dock hit-tests there.
+/// A PNG as a window icon (RGBA, 8 bits); `None` if it is not one.
+fn window_icon(png: &[u8]) -> Option<winit::window::Icon> {
+    let mut d = png::Decoder::new(std::io::Cursor::new(png));
+    d.set_transformations(png::Transformations::normalize_to_color8() | png::Transformations::ALPHA);
+    let mut r = d.read_info().ok()?;
+    let mut buf = vec![0; r.output_buffer_size()?];
+    let info = r.next_frame(&mut buf).ok()?;
+    if info.color_type != png::ColorType::Rgba {
+        return None;
+    }
+    buf.truncate(info.buffer_size());
+    winit::window::Icon::from_rgba(buf, info.width, info.height).ok()
+}
+
 fn content_origin(w: &Window) -> Vec2 {
     let p = if IOS { w.outer_position() } else { w.inner_position() };
     p.map(vec).unwrap_or(Vec2::ZERO)
@@ -427,6 +445,9 @@ impl<A: ShellApp> Shell<A> {
         }
         if !IOS {
             attrs = attrs.with_inner_size(LogicalSize::new(size.x, size.y));
+        }
+        if let Some(icon) = self.cfg.icon_png.and_then(window_icon) {
+            attrs = attrs.with_window_icon(Some(icon));
         }
         if main && !IOS {
             if let Some((x, y)) = self.cfg.position {
@@ -1126,4 +1147,18 @@ fn cpu_seconds() -> f64 {
     }
     #[cfg(not(unix))]
     0.0
+}
+
+#[cfg(test)]
+mod icon_tests {
+    /// The icon the desktop app ships decodes to a window icon (every size).
+    #[test]
+    fn shipped_icon_pngs_decode() {
+        for n in [16, 32, 48, 256] {
+            let path = format!("{}/../../apps/editor_desktop/icons/video-editor-{n}.png", env!("CARGO_MANIFEST_DIR"));
+            let png = std::fs::read(&path).unwrap();
+            assert!(super::window_icon(&png).is_some(), "{path}");
+        }
+        assert!(super::window_icon(b"not a png").is_none());
+    }
 }
