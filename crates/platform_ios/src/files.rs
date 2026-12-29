@@ -76,6 +76,9 @@ impl Storage for IosStorage {
     fn location(&self, loc: Location, name: &str) -> Result<MediaRef, StorageError> {
         self.files.location(loc, name)
     }
+    fn beside(&self, r: &MediaRef, ext: &str) -> Option<MediaRef> {
+        self.files.beside(&self.here(r), ext)
+    }
     // (`lock` is the port's own: iPadOS runs one copy of the app.)
     fn list(&self, loc: Location, folder: &str) -> Result<Vec<Listed>, StorageError> {
         self.files.list(loc, folder)

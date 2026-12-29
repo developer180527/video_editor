@@ -466,6 +466,10 @@ pub fn effects_list(ui: &mut Ui, app: &mut EditorUi) {
 pub fn add_effect(app: &mut EditorUi, clip: ClipId, plugin: &PluginRef) {
     let Some(info) = app.st.plugins.find(plugin) else { return };
     let Some((s, ti, c)) = app.snap().find_clip(clip) else { return };
+    if c.caption().is_some() {
+        app.errors.push("Effects do not go on captions: their look is their track's, in the Captions panel.".into());
+        return;
+    }
     // Sound effects go on audio clips, picture effects on video clips.
     let audio_track = s.tracks[ti].kind == TrackKind::Audio;
     if (info.kind == EffectKind::AudioFilter) != audio_track {

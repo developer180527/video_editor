@@ -14,11 +14,13 @@
 //!   a filesystem path — on iPad there is no path to keep.
 //! - Only `ve_command` changes a project. Everything else reads.
 
+mod caption;
 mod ids;
 mod param;
 mod timing;
 mod validate;
 
+pub use caption::*;
 pub use ids::*;
 pub use param::*;
 pub use timing::*;
@@ -34,7 +36,8 @@ use ve_time::{Rate, Time, TimeRange};
 /// 3: speed and remapping, transitions, nested sequences and multicam,
 ///    media variants, markers and in/out points, track channel layouts.
 ///    (All new fields have defaults: a schema-2 file reads as is.)
-pub const SCHEMA_VERSION: u32 = 3;
+/// 4: caption tracks. (A schema-3 file reads as is.)
+pub const SCHEMA_VERSION: u32 = 4;
 
 /// A read-only view of the document, shared across threads.
 pub type Snapshot = Arc<Project>;
@@ -291,6 +294,8 @@ pub struct Sequence {
     pub name: String,
     pub format: SequenceFormat,
     /// Video tracks first, bottom (V1) to top; then audio tracks, A1 down.
+    /// Caption tracks may sit anywhere among them (new ones go last): they
+    /// are drawn over the video whatever their place.
     pub tracks: Vector<Arc<Track>>,
     /// In/out points (what export renders) and sequence markers.
     #[serde(default)]
@@ -307,9 +312,18 @@ impl Sequence {
         Sequence { id: SequenceId::new(), name: name.into(), format, tracks: tracks.into_iter().map(Arc::new).collect(), marks: Marks::default() }
     }
 
-    /// The end of the last clip.
+    /// The end of the last clip. Captions do not lengthen a sequence that
+    /// has anything else in it: a caption file that runs a moment past the
+    /// film must not add black to its end.
     pub fn duration(&self) -> Time {
-        self.tracks.iter().filter_map(|t| t.clips.last().map(|c| c.timeline_range().end())).max().unwrap_or(Time::ZERO)
+        let end = |captions: bool| self.tracks.iter().filter(|t| (t.kind == TrackKind::Caption) == captions).filter_map(|t| t.end()).max();
+        end(false).or_else(|| end(true)).unwrap_or(Time::ZERO)
+    }
+
+    /// The end of the last clip of any kind, captions too: how far there is
+    /// anything to see on the timeline.
+    pub fn extent(&self) -> Time {
+        self.tracks.iter().filter_map(|t| t.end()).max().unwrap_or(Time::ZERO)
     }
 }
 
@@ -317,6 +331,9 @@ impl Sequence {
 pub enum TrackKind {
     Video,
     Audio,
+    /// Captions (subtitles): clips of [`ClipSource::Caption`], drawn over
+    /// the video in the track's style ([`Track::captions`]).
+    Caption,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -341,6 +358,9 @@ pub struct Track {
     /// to 1 (right).
     #[serde(default)]
     pub pan: f32,
+    /// Caption tracks: the captions' language and look.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captions: Option<Arc<CaptionSettings>>,
 }
 
 /// Channels of an audio track.
@@ -375,7 +395,13 @@ impl Track {
             layout: ChannelLayout::default(),
             volume_db: 0.0,
             pan: 0.0,
+            captions: (kind == TrackKind::Caption).then(Default::default),
         }
+    }
+
+    /// The end of the last clip, if there is one.
+    pub fn end(&self) -> Option<Time> {
+        self.clips.last().map(|c| c.timeline_range().end())
     }
 
     /// The clip under `t`, if any.
@@ -506,6 +532,13 @@ pub enum ClipSource {
         #[serde(default)]
         angle: Option<u32>,
     },
+    /// A caption: its text (line breaks and all), and where it sits when
+    /// that is not where its track's style puts it. Only on caption tracks.
+    Caption {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        place: Option<CaptionPlace>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -542,6 +575,14 @@ pub struct Clip {
 }
 
 impl Clip {
+    /// The caption's text, if the clip is one.
+    pub fn caption(&self) -> Option<&str> {
+        match &self.source {
+            ClipSource::Caption { text, .. } => Some(text),
+            _ => None,
+        }
+    }
+
     pub fn timeline_range(&self) -> TimeRange {
         TimeRange::new(self.timeline_start, self.source_range.duration)
     }

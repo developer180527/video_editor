@@ -57,6 +57,14 @@ pub fn panel(ui: &mut Ui, app: &mut EditorUi) {
             return;
         }
         match &clip {
+            Some((c, _)) if c.caption().is_some() => {
+                ui.container(Layout::column().width(Size::Grow(1.0)).height(Size::Grow(1.0)).align(Align::Center, Align::Center).gap(8.0), Frame::none(), |ui| {
+                    ui.text_with("Captions take their look from their track.", t.metrics.font_size, t.palette.text_faint);
+                    if ui.button("Open Captions").clicked {
+                        app.show_captions(false);
+                    }
+                });
+            }
             Some((c, video)) => tree(ui, app, c, *video),
             None => {
                 ui.container(

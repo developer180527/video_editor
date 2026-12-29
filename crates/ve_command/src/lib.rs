@@ -7,6 +7,7 @@
 //! applies completely and leaves a valid project, or fails and changes
 //! nothing.
 
+pub mod captions;
 mod history;
 pub mod edit;
 
@@ -26,7 +27,7 @@ pub enum CommandError {
     Overlap,
     #[error("the track is locked")]
     Locked,
-    #[error("a clip cannot go to a {0:?} track")]
+    #[error("captions go on caption tracks, and only captions do")]
     WrongTrackKind(TrackKind),
     #[error("a clip must be at least one tick long and start at or after zero")]
     BadRange,
@@ -95,6 +96,8 @@ pub enum Command {
     SetMarks { owner: MarksOwner, marks: Marks },
     /// An audio track's channel layout.
     SetTrackLayout { sequence: SequenceId, track: TrackId, layout: ChannelLayout },
+    /// A caption track's language and look.
+    SetCaptionSettings { sequence: SequenceId, track: TrackId, settings: Arc<CaptionSettings> },
     /// Several commands as one undo step, all or nothing.
     Batch { label: String, commands: Vec<Command> },
 }
@@ -139,6 +142,7 @@ impl Command {
             Command::SetAssetVariants { .. } => "Change Proxies".into(),
             Command::SetMarks { .. } => "Change Markers".into(),
             Command::SetTrackLayout { .. } => "Change Track Channels".into(),
+            Command::SetCaptionSettings { .. } => "Change Caption Style".into(),
             Command::Batch { label, .. } => label.clone(),
         }
     }
@@ -354,6 +358,17 @@ impl Command {
                 }
                 SetTrackLayout { sequence: *sequence, track: *track, layout: std::mem::replace(&mut t.layout, *layout) }
             }
+            SetCaptionSettings { sequence, track, settings } => {
+                let t = track_mut(p, *sequence, *track)?;
+                if t.kind != TrackKind::Caption {
+                    return Err(CommandError::WrongTrackKind(t.kind));
+                }
+                if t.locked {
+                    return Err(CommandError::Locked);
+                }
+                let old = t.captions.replace(settings.clone()).unwrap_or_default();
+                SetCaptionSettings { sequence: *sequence, track: *track, settings: old }
+            }
             Batch { label, commands } => {
                 // Applied in order on a scratch copy; `p` changes only if all succeed.
                 let mut scratch = p.clone();
@@ -420,7 +435,7 @@ fn source_duration(p: &Project, c: &Clip) -> Option<Time> {
     match &c.source {
         ClipSource::Asset { asset, .. } => p.assets.get(asset)?.info.as_ref().map(|i| i.duration),
         ClipSource::Sequence { sequence, .. } => p.sequences.get(sequence).map(|s| s.duration()),
-        ClipSource::Generator { .. } => None,
+        ClipSource::Generator { .. } | ClipSource::Caption { .. } => None,
     }
 }
 
@@ -545,6 +560,9 @@ fn replace_at(t: &mut Track, i: usize, clip: &Arc<Clip>) -> bool {
 fn place(t: &mut Track, clip: Arc<Clip>, except: Option<ClipId>) -> Result<(), CommandError> {
     if t.locked {
         return Err(CommandError::Locked);
+    }
+    if clip.caption().is_some() != (t.kind == TrackKind::Caption) {
+        return Err(CommandError::WrongTrackKind(t.kind));
     }
     if !t.is_free(clip.timeline_range(), except) {
         return Err(CommandError::Overlap);

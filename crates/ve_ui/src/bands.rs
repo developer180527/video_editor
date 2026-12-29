@@ -34,6 +34,7 @@ pub(crate) fn target(clip: &Clip, kind: TrackKind) -> Option<Target> {
     let (plugin, param, audio) = match kind {
         TrackKind::Video => (intrinsic::OPACITY, "opacity", false),
         TrackKind::Audio => (intrinsic::VOLUME, "level", true),
+        TrackKind::Caption => return None,
     };
     let e = clip.effects.iter().find(|e| e.plugin.id == plugin)?;
     Some(Target { effect: e.id, param, audio })

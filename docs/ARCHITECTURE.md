@@ -199,6 +199,18 @@ Motion, Opacity, Volume and Panner are `EffectInfo`s with
 Controls is generated from `ParamInfo`, so intrinsic and plugin effects get
 the same stopwatch, keyframes, reset and undo.
 
+### D19. Captions are clips, and are drawn as titles
+A caption track (`TrackKind::Caption`) holds clips whose source is their text
+(`ClipSource::Caption`), so moving, trimming, snapping, razor and undo are the
+ones every clip has; `ve_command::captions` adds what only text needs (split
+its words, merge). The look belongs to the track (`CaptionSettings`), in sizes
+relative to the picture. `evaluate()` turns a caption into a layer of the
+built-in title generator over the video tracks, so the monitor, nests and
+burnt-in exports cannot differ. Captions do not lengthen a sequence that has
+anything else in it. SRT and WebVTT are read and written in
+`ve_engine::captions`; an export either burns captions in or writes such files
+beside the video (never over a file that holds something else).
+
 ## Phases
 
 | Phase | Done when (on desktop **and** iPad) |

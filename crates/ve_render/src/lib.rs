@@ -9,10 +9,12 @@
 //!   linear-light target. wgpu is the GPU layer on every platform (Metal on
 //!   Apple, Vulkan/D3D12 elsewhere), so this is not a port.
 
+mod captions;
 mod compositor;
 pub mod generate;
 pub mod scopes;
 
+pub use captions::caption_params;
 pub use compositor::{display_color_to_working, quad, turn_uv, yuv_levels, Blend, Compositor, EffectPipelines, LayerSource, NestedLayers, Readback, RenderTransition, DEEP_FORMAT, GpuEffect, Motion, RenderLayer, TextureImporter, WorkingSpace, DISPLAY_FORMAT, WORKING_FORMAT};
 
 use std::sync::Arc;
@@ -131,9 +133,14 @@ impl Layer {
     }
 }
 
-/// What the sequence shows at `t`.
+/// What the sequence shows at `t`: its video tracks, bottom to top, then
+/// the captions over them.
 pub fn evaluate(seq: &Sequence, t: Time, quality: Quality) -> FramePlan {
-    let layers = seq.tracks.iter().filter(|tr| tr.kind == TrackKind::Video && tr.enabled).filter_map(|tr| track_layer(tr, t)).collect();
+    let shown = |kind| seq.tracks.iter().filter(move |tr| tr.kind == kind && tr.enabled);
+    let layers = shown(TrackKind::Video)
+        .filter_map(|tr| track_layer(tr, t))
+        .chain(captions::layers(shown(TrackKind::Caption), t, (seq.format.width, seq.format.height)))
+        .collect();
     FramePlan {
         time: t,
         width: ((seq.format.width as f32 * quality.scale).round() as u32).max(1),

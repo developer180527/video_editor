@@ -19,6 +19,7 @@ pub fn make_clip(
     let suffix = match kind {
         TrackKind::Video => " [V]",
         TrackKind::Audio => " [A]",
+        TrackKind::Caption => "",
     };
     let size = asset.info.as_ref().and_then(|i| i.video.as_ref()).map(|v| v.display_size()).unwrap_or((format.width, format.height));
     clip_of(
@@ -62,6 +63,7 @@ fn intrinsics(registry: &Registry, format: &SequenceFormat, kind: TrackKind, siz
     let ids: &[&str] = match kind {
         TrackKind::Video => &[intrinsic::MOTION, intrinsic::OPACITY],
         TrackKind::Audio => &[intrinsic::VOLUME, intrinsic::PANNER],
+        TrackKind::Caption => &[],
     };
     let (sw, sh) = (size.0 as f64, size.1 as f64);
     ids.iter()

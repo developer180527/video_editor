@@ -538,3 +538,68 @@ fn edits_are_autosaved_once_the_editor_is_left_alone() {
     }
     assert!(client.published().dirty, "autosaved is not saved");
 }
+
+/// Captions in from a file and out to one, through the project file between.
+#[test]
+fn captions_import_save_and_export() {
+    let dir = tmp("captions");
+    let mut e = engine(&dir);
+    add_generator_clip(&mut e, 0, 10);
+    // The third runs into the second; the last runs past the film.
+    let srt = "1\n00:00:01,000 --> 00:00:02,500\nHello\n\n2\n00:00:04,000 --> 00:00:06,000\nTwo\nlines\n\n3\n00:00:02,500 --> 00:00:05,000\nEarly\n\n4\n00:00:09,000 --> 00:00:12,000\n{\\an8}Late\n";
+    std::fs::write(dir.join("film.pt-BR.srt"), srt).unwrap();
+    e.drain_events();
+    e.import_any(dir.join("film.pt-BR.srt").to_str().unwrap()).unwrap();
+    let said: Vec<String> = e.drain_events().into_iter().filter_map(|e| if let Event::Note(n) = e { Some(n) } else { None }).collect();
+    assert_eq!(said, ["4 captions imported from film.pt-BR.srt. 1 caption overlapped another and was joined or shortened."]);
+
+    let snap = e.snapshot();
+    let seq = snap.active().unwrap();
+    let t = seq.tracks.last().unwrap().clone();
+    assert_eq!((t.kind, t.name.as_str(), t.captions.as_ref().unwrap().language.as_str()), (TrackKind::Caption, "C1", "pt-BR"));
+    assert_eq!(t.clips.iter().map(|c| c.caption().unwrap()).collect::<Vec<_>>(), ["Hello", "Early", "Two\nlines", "Late"]);
+    assert_eq!(t.clips[1].timeline_range().end(), Time::from_seconds(4), "ends where the next begins");
+    assert_eq!(seq.duration(), Time::from_seconds(10), "captions do not lengthen the film");
+
+    // Through a save and an open.
+    let file = MediaRef(format!("file:{}", dir.join("p.veproj").display()));
+    e.save_as(file.clone()).unwrap();
+    let mut again = engine(&dir);
+    again.open(file).unwrap();
+    assert_eq!(*again.snapshot(), *snap);
+
+    let out = dir.join("out.vtt");
+    again.export_captions(t.id, &MediaRef(format!("file:{}", out.display())), CaptionFormat::Vtt).unwrap();
+    let text = std::fs::read_to_string(&out).unwrap();
+    assert!(text.starts_with("WEBVTT\n\n00:00:01.000 --> 00:00:02.500\nHello\n\n") && text.contains("00:00:09.000 --> 00:00:12.000 line:5%\nLate\n"), "{text}");
+
+    // One undo step; and a file that is no caption file says so.
+    assert_eq!(e.undo_label(), Some("Import Captions"));
+    e.undo();
+    assert!(e.snapshot().active().unwrap().tracks.iter().all(|t| t.kind != TrackKind::Caption));
+    std::fs::write(dir.join("bad.srt"), "nothing here").unwrap();
+    assert_eq!(e.import_any(dir.join("bad.srt").to_str().unwrap()).unwrap_err().to_string(), "no captions found in it");
+    // A letter the picture cannot show is worth a warning.
+    std::fs::write(dir.join("zh.srt"), "1\n00:00:01,000 --> 00:00:02,000\n你好\n").unwrap();
+    e.drain_events();
+    e.import_any(dir.join("zh.srt").to_str().unwrap()).unwrap();
+    assert!(e.drain_events().iter().any(|e| matches!(e, Event::Error(m) if m.contains('你'))));
+}
+
+#[test]
+fn nesting_leaves_captions_behind() {
+    let mut e = engine(&tmp("nest-captions"));
+    let bars = add_generator_clip(&mut e, 0, 5);
+    let seq = e.snapshot().active().unwrap().id;
+    let cue = captions::Cue { range: TimeRange::new(Time::ZERO, Time::from_seconds(1)), text: "Hi".into(), place: None };
+    let (track, cmd) = caption_edit::add_track(&e.snapshot(), seq, Default::default(), &[cue]).unwrap();
+    e.execute(cmd).unwrap();
+    let snap = e.snapshot();
+    let caption = snap.active().unwrap().track(track).unwrap().1.clips[0].id;
+    let plugins = e.plugins().clone();
+    let make = |s: &Sequence, k, l| make_sequence_clip(&plugins, &SequenceFormat::default(), s, k, l);
+    e.execute(edit::nest(&snap, seq, &[bars, caption], "Nest", make).unwrap()).unwrap();
+    let after = e.snapshot();
+    assert!(after.active().unwrap().track(track).unwrap().1.clips.iter().any(|c| c.id == caption), "still captions this film");
+    assert!(edit::nest(&snap, seq, &[caption], "Nest", make).is_err(), "nothing else to nest");
+}

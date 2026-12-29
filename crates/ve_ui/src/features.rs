@@ -29,6 +29,8 @@ pub enum Dialog {
     /// Unsaved work from earlier sessions. `delete`: the one whose Delete
     /// was pressed, to be confirmed.
     Recover { delete: Option<usize> },
+    /// Write a caption track to a file: which, and as what.
+    ExportCaptions { track: TrackId, format: usize },
 }
 
 /// Marker colours as they are drawn.
@@ -224,6 +226,9 @@ impl EditorUi {
     /// Put a `plugin` transition at `clip`'s `edge`.
     pub(crate) fn add_transition(&mut self, clip: ClipId, edge: Edge, plugin: PluginRef) {
         let Some((seq, ti, c)) = self.snap().find_clip(clip).map(|(s, ti, c)| (s.clone(), ti, c.clone())) else { return };
+        if self.refuse_caption(&c) {
+            return;
+        }
         match self.new_transition(&seq.tracks[ti], &c, edge, plugin) {
             Some((owner, edge, tr)) => {
                 self.view.selected_transition = Some((owner, edge));
@@ -280,11 +285,23 @@ impl EditorUi {
 
     // ---- speed, holds ------------------------------------------------------
 
+    /// Whether `c` is a caption, which this cannot be done to (and says so).
+    fn refuse_caption(&mut self, c: &Clip) -> bool {
+        let yes = c.caption().is_some();
+        if yes {
+            self.errors.push("That does not apply to captions.".into());
+        }
+        yes
+    }
+
     pub(crate) fn open_speed_dialog(&mut self) {
         let Some(c) = self.subject_clip() else {
             self.errors.push("Select a clip to change its speed.".into());
             return;
         };
+        if self.refuse_caption(&c) {
+            return;
+        }
         let (percent, reverse) = match c.retime {
             Retime::Speed(r) => ((r.as_f64().abs() * 100.0) as f32, r.num < 0),
             Retime::Remap(_) => (100.0, false),
@@ -319,6 +336,9 @@ impl EditorUi {
             self.errors.push("No clip under the playhead to hold.".into());
             return;
         };
+        if self.refuse_caption(&c) {
+            return;
+        }
         let r = edit::frame_hold(self.snap(), c.id, self.playhead);
         self.run_edit(r);
     }
@@ -505,6 +525,7 @@ impl EditorUi {
         let opts = ModalOptions { width: 380.0, ..Default::default() };
         match dialog {
             Dialog::Recover { delete } => self.recover_dialog(ui, delete),
+            Dialog::ExportCaptions { track, format } => self.export_captions_dialog(ui, track, format),
             Dialog::Speed { clip, mut percent, mut reverse, mut ripple } => {
                 let dur = self.snap().find_clip(clip).map(|(_, _, c)| c.source_range.duration);
                 let r = ui.modal("speed", "Clip Speed / Duration", &opts, |ui| {
@@ -612,7 +633,7 @@ fn ago(t: std::time::SystemTime) -> String {
 }
 
 /// A dialog's Cancel / OK row: `(cancel, ok)`.
-fn buttons(ui: &mut Ui) -> (bool, bool) {
+pub(crate) fn buttons(ui: &mut Ui) -> (bool, bool) {
     ui.row(|ui| {
         ui.flex();
         (ui.button("Cancel").clicked, ui.button_primary("OK").clicked)

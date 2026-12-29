@@ -23,6 +23,8 @@ pub enum Action {
     RemoveProxy,
     LinkMedia,
     Export,
+    /// A caption track to an SRT or WebVTT file.
+    ExportCaptions,
     Undo,
     Redo,
     Speed,
@@ -60,6 +62,14 @@ pub enum Action {
     /// A new track above the video tracks / below the audio tracks.
     AddVideoTrack,
     AddAudioTrack,
+    AddCaptionTrack,
+    /// A caption at the playhead (on a new track if there is none), or the
+    /// one that is there, to type in.
+    AddCaption,
+    /// Cut the caption under the playhead in two, sharing out its words.
+    SplitCaption,
+    /// Join the selected caption with the next.
+    MergeCaptions,
     /// Start (or stop) recording a voice-over on the targeted audio track.
     RecordVoiceOver,
     /// Delete a track (its clips with it; undoable).
@@ -128,6 +138,7 @@ impl EditorUi {
         let sel = !self.view.selection.is_empty();
         let asset = self.view.selected_asset.filter(|a| snap.assets.contains_key(a));
         let has_proxy = asset.and_then(|a| snap.assets.get(&a)).is_some_and(|a| a.variants.iter().any(|v| v.kind == VariantKind::Proxy));
+        let captions = snap.active().is_some_and(|s| s.tracks.iter().any(|t| t.kind == TrackKind::Caption && !t.clips.is_empty()));
         let mut b = Builder(Vec::new());
         let mut out = Vec::new();
 
@@ -144,6 +155,7 @@ impl EditorUi {
             .item("Link Media…", Action::LinkMedia, None, asset.is_some())
             .sep()
             .on("Export Media…", Action::Export, primary(Key::M))
+            .item("Export Captions…", Action::ExportCaptions, None, captions)
             .sep()
             .on("Settings…", Action::OpenSettings, primary(Key::Comma));
         out.push(b.menu("File"));
@@ -178,6 +190,7 @@ impl EditorUi {
             .sep()
             .on("Add Video Track", Action::AddVideoTrack, None)
             .on("Add Audio Track", Action::AddAudioTrack, None)
+            .on("Add Caption Track", Action::AddCaptionTrack, None)
             .sep()
             .check("Record Voice-over", Action::RecordVoiceOver, self.engine.is_recording())
             .sep()
@@ -202,6 +215,10 @@ impl EditorUi {
         out.push(b.menu("Markers"));
 
         b.on("New Title", Action::NewTitle, None).on("New Color Matte", Action::NewColorMatte, None).on("New Bars", Action::NewBars, None);
+        b.sep()
+            .on("Add Caption", Action::AddCaption, Some(Chord::primary(Key::C).alt()))
+            .item("Split Caption at Playhead", Action::SplitCaption, None, captions)
+            .item("Merge with Next Caption", Action::MergeCaptions, None, captions);
         out.push(b.menu("Graphics"));
 
         let open = dock::open_tabs(&self.dock);
@@ -241,12 +258,15 @@ impl EditorUi {
             }
             Action::LinkMedia => self.requests.extend(self.view.selected_asset.map(HostRequest::RelinkMedia)),
             Action::Export => self.show_export = true,
+            Action::ExportCaptions => self.open_export_captions(),
             Action::Undo => {
                 (self.pending_marks, self.pending_band) = (None, None);
+                self.caption_text = None;
                 self.engine.undo()
             }
             Action::Redo => {
                 (self.pending_marks, self.pending_band) = (None, None);
+                self.caption_text = None;
                 self.engine.redo()
             }
             Action::Speed => self.open_speed_dialog(),
@@ -293,6 +313,13 @@ impl EditorUi {
             Action::ResetWorkspace => dock::reset(&mut self.dock, self.touch),
             Action::AddVideoTrack => self.add_track(ve_model::TrackKind::Video),
             Action::AddAudioTrack => self.add_track(ve_model::TrackKind::Audio),
+            Action::AddCaptionTrack => {
+                self.add_track(ve_model::TrackKind::Caption);
+                self.show_captions(false);
+            }
+            Action::AddCaption => self.add_caption(self.playhead),
+            Action::SplitCaption => self.split_caption(),
+            Action::MergeCaptions => self.merge_captions(),
             Action::RecordVoiceOver => {
                 // The targeted audio track, else the first.
                 let seq = self.engine.snapshot().active().cloned();
@@ -318,30 +345,41 @@ impl EditorUi {
     }
 
     /// A new, empty track: video above the others (V3 after V2), audio below
-    /// them (A3 after A2). It is targeted, so the next edit can land on it.
+    /// them (A3 after A2), captions above everything. It is targeted, so the next edit can land on it.
     pub(crate) fn add_track(&mut self, kind: ve_model::TrackKind) {
         // The engine's document, not this frame's copy: two adds before the
         // next frame must not land in the same place.
         let Some(seq) = self.engine.snapshot().active().cloned() else { return };
         let of_kind = seq.tracks.iter().filter(|t| t.kind == kind).count();
-        let prefix = if kind == ve_model::TrackKind::Video { "V" } else { "A" };
+        let prefix = match kind {
+            ve_model::TrackKind::Video => "V",
+            ve_model::TrackKind::Audio => "A",
+            ve_model::TrackKind::Caption => "C",
+        };
         // Video tracks come first (V1 at the bottom), then audio (A1 down).
         let index = match kind {
             ve_model::TrackKind::Video => seq.tracks.iter().rposition(|t| t.kind == kind).map_or(0, |i| i + 1),
-            ve_model::TrackKind::Audio => seq.tracks.len(),
+            ve_model::TrackKind::Audio | ve_model::TrackKind::Caption => seq.tracks.len(),
         };
         let track = ve_model::Track::new(kind, format!("{prefix}{}", of_kind + 1));
-        self.view.targeted.retain(|t| seq.track(*t).is_some_and(|(_, x)| x.kind != kind));
-        self.view.targeted.insert(track.id);
+        // (A caption track is not: captions are cut and lifted with the film
+        // only when the user says so, by targeting it.)
+        if kind == ve_model::TrackKind::Caption {
+            self.view.caption_track = Some(track.id);
+        } else {
+            self.view.targeted.retain(|t| seq.track(*t).is_some_and(|(_, x)| x.kind != kind));
+            self.view.targeted.insert(track.id);
+        }
         self.run(ve_engine::Command::AddTrack { sequence: seq.id, index, track: std::sync::Arc::new(track) });
     }
 
     /// Delete `track` and what is on it. The last track of a kind stays: a
-    /// sequence keeps somewhere to put video and sound.
+    /// sequence keeps somewhere to put video and sound. (It can do without
+    /// captions.)
     pub(crate) fn delete_track(&mut self, track: ve_model::TrackId) {
         let Some(seq) = self.engine.snapshot().active().cloned() else { return };
         let Some((_, t)) = seq.track(track) else { return };
-        if seq.tracks.iter().filter(|x| x.kind == t.kind).count() <= 1 {
+        if t.kind != ve_model::TrackKind::Caption && seq.tracks.iter().filter(|x| x.kind == t.kind).count() <= 1 {
             self.errors.push(format!("{} is the only {} track.", t.name, if t.kind == ve_model::TrackKind::Video { "video" } else { "audio" }));
             return;
         }

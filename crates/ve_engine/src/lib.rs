@@ -13,6 +13,7 @@
 //! Today the engine runs on the caller's thread; moving it behind a channel
 //! (or a socket) changes nothing for callers.
 
+pub mod captions;
 mod client;
 mod clips;
 pub mod export;
@@ -27,6 +28,7 @@ mod viewer;
 pub use client::{EngineClient, Published, RecordingStatus, Waker};
 pub use clips::{clips_for_asset, default_value, make_clip, make_generator_clip, make_sequence_clip};
 pub use ve_command::edit;
+pub use ve_command::captions as caption_edit;
 pub use ve_plugin_host::intrinsic;
 pub use ve_plugin_host::clap::ClapHost;
 pub use ve_ports::{AudioPlugins, AudioProcessor};
@@ -40,7 +42,8 @@ pub use ve_plugin_host::{EffectInfo, EffectKind, Implementation, ParamInfo, Para
 pub use ve_render::{FramePlan, Quality, TextureImporter};
 pub use frame::Frame;
 pub use viewer::{SourceView, Viewer};
-pub use export::{ExportPreset, ExportState};
+pub use captions::CaptionFormat;
+pub use export::{ExportCaptions, ExportPreset, ExportState};
 pub use jobs::{JobContext, JobId, JobInfo, JobKind, JobState, Jobs};
 pub use proxy::proxy_size;
 pub use recovery::Recoverable;
@@ -65,6 +68,8 @@ pub enum EngineError {
     Media(#[from] MediaError),
     #[error(transparent)]
     File(#[from] ProjectFileError),
+    #[error(transparent)]
+    Captions(#[from] captions::CaptionError),
 }
 
 /// What changed, for frontends to react to.
@@ -77,6 +82,8 @@ pub enum Event {
     PluginsChanged,
     /// Something failed that the user should hear about.
     Error(String),
+    /// Something done that is worth a word.
+    Note(String),
 }
 
 pub struct Engine {
@@ -403,6 +410,63 @@ impl Engine {
         Ok(id)
     }
 
+    /// Import a caption file the user picked: its captions, on a new caption
+    /// track of the active sequence. Returns the track.
+    pub fn import_captions(&mut self, picked: &str) -> Result<TrackId, EngineError> {
+        use std::io::Read;
+        use ve_command::captions as edits;
+        let storage = &self.platform.storage;
+        let file = storage.make_ref(picked)?;
+        let name = storage.display_name(&file);
+        let mut bytes = Vec::new();
+        storage.open_read(&file)?.take(captions::MAX_BYTES + 1).read_to_end(&mut bytes).map_err(StorageError::from)?;
+        if bytes.len() as u64 > captions::MAX_BYTES {
+            return Err(captions::CaptionError::TooLarge.into());
+        }
+        let text = captions::decode(&bytes);
+        // By what is in it: a WebVTT file says so, whatever it is called.
+        let vtt = text.trim_start().starts_with("WEBVTT");
+        let format = if vtt { CaptionFormat::Vtt } else { CaptionFormat::Srt };
+        let (cues, changed) = edits::tidy(captions::parse(&text, format)?);
+        let seq = self.project.active().cloned().ok_or(CommandError::NotFound("sequence"))?;
+        let settings = CaptionSettings { language: captions::language_of(&name), ..Default::default() };
+        let (track, add) = edits::add_track(&self.project, seq.id, settings, &cues)?;
+        self.execute(Command::Batch { label: "Import Captions".into(), commands: vec![add] })?;
+        let n = |n: usize| format!("{n} caption{}", if n == 1 { "" } else { "s" });
+        let mut note = format!("{} imported from {name}.", n(cues.len()));
+        if changed > 0 {
+            note.push_str(&format!(" {} overlapped another and {} joined or shortened.", n(changed), if changed == 1 { "was" } else { "were" }));
+        }
+        self.events.push(Event::Note(note));
+        // Say so now, not when an export comes back with boxes for letters.
+        let missing = ve_render::generate::missing_letters(&cues.iter().map(|c| c.text.as_str()).collect::<Vec<_>>().join(" "));
+        if !missing.is_empty() {
+            let some: String = missing.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(" ");
+            self.events.push(Event::Error(format!("The built-in font has no {some} in it: such captions show as boxes in the picture. Exported as a caption file they are fine.")));
+        }
+        Ok(track)
+    }
+
+    /// Import a file by what it is: captions, or media for the bin.
+    pub fn import_any(&mut self, picked: &str) -> Result<(), EngineError> {
+        match CaptionFormat::of_file(picked) {
+            Some(_) => self.import_captions(picked).map(drop),
+            None => self.import(picked).map(drop),
+        }
+    }
+
+    /// Write the captions of `track` (in the active sequence) to `to`, timed
+    /// from the sequence's start.
+    pub fn export_captions(&mut self, track: TrackId, to: &MediaRef, format: CaptionFormat) -> Result<(), EngineError> {
+        let seq = self.project.active().ok_or(CommandError::NotFound("sequence"))?;
+        let (_, t) = seq.track(track).ok_or(CommandError::NotFound("track"))?;
+        let cues = captions::cues(t);
+        let place = t.captions.as_ref().map(|c| c.style.place).unwrap_or_default();
+        self.platform.storage.write_atomic(to, captions::write(&cues, format, place).as_bytes())?;
+        self.events.push(Event::Note(format!("Captions exported to {}.", self.platform.storage.display_name(to))));
+        Ok(())
+    }
+
     /// Import `picked` and lay its sound on `track` at `at` in the active
     /// sequence, overwriting what is there (a finished voice-over).
     pub fn import_placed(&mut self, picked: &str, track: TrackId, at: Time) -> Result<AssetId, EngineError> {
@@ -727,7 +791,7 @@ fn same_audio(a: &Project, b: &Project) -> bool {
             b.sequences.get(id).is_some_and(|sb| {
                 Arc::ptr_eq(sa, sb)
                     || (sa.tracks.len() == sb.tracks.len()
-                        && sa.tracks.iter().zip(sb.tracks.iter()).all(|(ta, tb)| ta.kind == TrackKind::Video || Arc::ptr_eq(ta, tb)))
+                        && sa.tracks.iter().zip(sb.tracks.iter()).all(|(ta, tb)| (ta.kind != TrackKind::Audio && ta.kind == tb.kind) || Arc::ptr_eq(ta, tb)))
             })
         })
 }

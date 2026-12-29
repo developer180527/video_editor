@@ -81,6 +81,29 @@ fn ns_string(s: &str) -> *mut AnyObject {
     unsafe { msg_send![class!(NSString), stringWithUTF8String: c.as_ptr()] }
 }
 
+/// What iPadOS calls files ending in `.ext`: Info.plist declares caption
+/// files, but another app may have claimed them under a name of its own,
+/// and the picker goes by the name in force.
+fn types_of(ext: &str) -> Vec<String> {
+    let Some(class) = AnyClass::get("UTType") else { return Vec::new() };
+    unsafe {
+        let none: *mut AnyObject = null_mut();
+        let found: *mut AnyObject = msg_send![class, typesWithTag: ns_string(ext), tagClass: ns_string("public.filename-extension"), conformingToType: none];
+        if found.is_null() {
+            return Vec::new();
+        }
+        let n: usize = msg_send![found, count];
+        (0..n)
+            .filter_map(|i| {
+                let t: *mut AnyObject = msg_send![found, objectAtIndex: i];
+                let id: *mut AnyObject = msg_send![t, identifier];
+                let s: *const c_char = msg_send![id, UTF8String];
+                (!s.is_null()).then(|| CStr::from_ptr(s).to_string_lossy().into_owned())
+            })
+            .collect()
+    }
+}
+
 pub fn present(window: &Window, d: FileDialog, proxy: EventLoopProxy<UserEvent>) {
     if let FileDialog::SaveProject { default_name } | FileDialog::SaveMedia { default_name, .. } = &d {
         let home = std::env::var("HOME").unwrap_or_default();
@@ -88,9 +111,12 @@ pub fn present(window: &Window, d: FileDialog, proxy: EventLoopProxy<UserEvent>)
         let _ = proxy.send_event(UserEvent::Picked(d, vec![path]));
         return;
     }
-    let types: &[&str] = match d {
-        FileDialog::OpenMedia => &["public.movie", "public.audio", "public.image"],
-        _ => &["public.data"],
+    let types: Vec<String> = match d {
+        FileDialog::OpenMedia => {
+            let known = ["public.movie", "public.audio", "public.image"].map(String::from);
+            known.into_iter().chain(["srt", "vtt"].into_iter().flat_map(types_of)).collect()
+        }
+        _ => vec!["public.data".into()],
     };
     let Ok(handle) = window.window_handle() else { return };
     let RawWindowHandle::UiKit(h) = handle.as_raw() else { return };

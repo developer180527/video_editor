@@ -63,6 +63,7 @@ enum Request {
     Undo,
     Redo,
     Import(Vec<String>),
+    ExportCaptions(ve_model::TrackId, MediaRef, crate::CaptionFormat),
     /// Import a file and lay it on `track` at `at` (a finished voice-over).
     ImportPlaced { picked: String, track: ve_model::TrackId, at: Time },
     NewProject(String),
@@ -248,9 +249,14 @@ impl Engine {
                             for p in paths {
                                 let name = std::path::Path::new(&p).file_name().map(|n| n.to_string_lossy().into_owned());
                                 flush(&mut self, Some(format!("Importing {}", name.unwrap_or_else(|| p.clone()))), adopted);
-                                if let Err(err) = self.import(&p) {
+                                if let Err(err) = self.import_any(&p) {
                                     let _ = etx.send(Event::Error(format!("{p}: {err}")));
                                 }
+                            }
+                        }
+                        Request::ExportCaptions(track, to, format) => {
+                            if let Err(err) = self.export_captions(track, &to, format) {
+                                let _ = etx.send(Event::Error(format!("Could not export the captions: {err}")));
                             }
                         }
                         Request::ImportPlaced { picked, track, at } => {
@@ -406,8 +412,15 @@ impl EngineClient {
         self.recording.lock().unwrap().as_ref().map(|r| RecordingStatus { track: r.track, start: r.start, elapsed: r.elapsed(), peak: r.take_peak() })
     }
 
+    /// Import files: media into the bin, caption files onto caption tracks
+    /// of the active sequence.
     pub fn import(&self, paths: Vec<String>) {
         self.send(Request::Import(paths));
+    }
+
+    /// Write `track`'s captions to `to`.
+    pub fn export_captions(&self, track: ve_model::TrackId, to: MediaRef, format: crate::CaptionFormat) {
+        self.send(Request::ExportCaptions(track, to, format));
     }
 
     pub fn new_project(&self, name: &str) {
@@ -704,12 +717,18 @@ impl EngineClient {
         self.jobs.set_context(crate::JobContext { platform: self.platform.clone(), gpu, importer, attach: Arc::new(attach) });
     }
 
-    /// Queue an export of the active sequence as it is now.
+    /// Queue an export of the active sequence as it is now, its captions in
+    /// the picture as the monitor shows them.
     pub fn queue_export(&self, preset: crate::ExportPreset, out: MediaRef) -> crate::JobId {
+        self.queue_export_with(preset, out, crate::ExportCaptions::Burn)
+    }
+
+    /// [`Self::queue_export`], with a choice of what becomes of the captions.
+    pub fn queue_export_with(&self, preset: crate::ExportPreset, out: MediaRef, captions: crate::ExportCaptions) -> crate::JobId {
         let p = self.published();
         let name = self.platform.storage.display_name(&out);
         let seq = p.snapshot.active().map(|s| s.name.clone()).unwrap_or_default();
-        self.jobs.add(name, format!("{seq} · {}", preset.label()), crate::JobKind::Export { project: p.snapshot, plugins: p.plugins, preset, out })
+        self.jobs.add(name, format!("{seq} · {}", preset.label()), crate::JobKind::Export { project: p.snapshot, plugins: p.plugins, preset, out, captions })
     }
 
     /// Queue a proxy of each of `assets` (those with a picture), `height` tall.

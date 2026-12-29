@@ -52,9 +52,7 @@ impl EditorUi {
     /// Open `asset` in the Source monitor and bring the monitor forward.
     pub(crate) fn open_in_source(&mut self, asset: AssetId) {
         self.engine.set_source(asset);
-        if let Some(at) = self.dock_mut().find_tab(|t| *t == crate::Tab::Source) {
-            self.dock_mut().focus_tab(at);
-        }
+        self.wanted_tab = Some(crate::Tab::Source);
     }
 
     /// Insert (or overwrite) the Source monitor's marked part into the

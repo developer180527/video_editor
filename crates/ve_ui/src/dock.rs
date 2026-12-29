@@ -23,12 +23,14 @@ pub enum Tab {
     TrackMixer,
     Color,
     Graphics,
+    /// A caption track's text and look.
+    Captions,
     /// Exports and proxies: running, queued, done.
     Jobs,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 16] = [
+    pub const ALL: [Tab; 17] = [
         Tab::Source,
         Tab::EffectControls,
         Tab::AudioClipMixer,
@@ -44,6 +46,7 @@ impl Tab {
         Tab::TrackMixer,
         Tab::Color,
         Tab::Graphics,
+        Tab::Captions,
         Tab::Jobs,
     ];
 
@@ -65,6 +68,7 @@ impl Tab {
             Tab::TrackMixer => "track-mixer",
             Tab::Color => "color",
             Tab::Graphics => "essential-graphics",
+            Tab::Captions => "captions",
             Tab::Jobs => "jobs",
         })
         .0
@@ -88,6 +92,7 @@ impl Tab {
             Tab::TrackMixer => "Audio Track Mixer",
             Tab::Color => "Lumetri Color",
             Tab::Graphics => "Essential Graphics",
+            Tab::Captions => "Captions",
             Tab::Jobs => "Jobs",
         }
     }
@@ -99,7 +104,7 @@ impl Tab {
 
 pub(crate) fn initial(touch: bool) -> DockState<Tab> {
     let mut dock = DockState::new();
-    let mut top_left = dock.leaf(vec![Tab::Source, Tab::EffectControls, Tab::Color, Tab::Graphics, Tab::Scopes, Tab::TrackMixer, Tab::AudioClipMixer, Tab::Metadata]);
+    let mut top_left = dock.leaf(vec![Tab::Source, Tab::EffectControls, Tab::Color, Tab::Graphics, Tab::Captions, Tab::Scopes, Tab::TrackMixer, Tab::AudioClipMixer, Tab::Metadata]);
     if let DockNode::Leaf(l) = &mut top_left {
         l.active = 1;
     }
@@ -147,6 +152,7 @@ impl TabViewer for Viewer<'_> {
             Tab::TrackMixer => format!("Audio Track Mixer: {seq}"),
             Tab::Color => "Lumetri Color".into(),
             Tab::Graphics => "Essential Graphics".into(),
+            Tab::Captions => "Captions".into(),
             Tab::Jobs => crate::jobs_panel::title(self.app),
         }
     }
@@ -180,6 +186,7 @@ impl TabViewer for Viewer<'_> {
             Tab::TrackMixer => crate::mixer_panel::panel(ui, self.app),
             Tab::Color => crate::color_panel::panel(ui, self.app),
             Tab::Graphics => crate::graphics::panel(ui, self.app),
+            Tab::Captions => crate::captions_panel::panel(ui, self.app),
             Tab::Jobs => crate::jobs_panel::panel(ui, self.app),
             other => placeholder(ui, &self.title(other)),
         }

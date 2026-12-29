@@ -373,12 +373,14 @@ pub fn frame_hold(p: &Project, clip: ClipId, at: Time) -> Result<Command, Comman
 /// the earliest, and are replaced by one clip of the new sequence per kind
 /// (on the lowest video and highest audio track they used), linked. `make`
 /// builds that clip from the new sequence (with its intrinsic effects).
+/// Captions among them stay where they are: they caption this sequence.
 pub fn nest(p: &Project, seq: SequenceId, clips: &[ClipId], name: &str, make: impl Fn(&Sequence, TrackKind, Option<LinkId>) -> Clip) -> Result<Command, CommandError> {
     let parent = p.sequence(seq).ok_or(CommandError::NotFound("sequence"))?;
     let picked: Vec<(usize, Arc<Clip>)> = parent
         .tracks
         .iter()
         .enumerate()
+        .filter(|(_, t)| t.kind != TrackKind::Caption)
         .flat_map(|(ti, t)| t.clips.iter().filter(|c| clips.contains(&c.id)).map(move |c| (ti, c.clone())))
         .collect();
     let t0 = picked.iter().map(|(_, c)| c.timeline_start).min().ok_or(CommandError::NotFound("clips to nest"))?;

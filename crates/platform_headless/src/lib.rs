@@ -100,6 +100,12 @@ impl Storage for FileStorage {
         }
     }
 
+    fn beside(&self, r: &MediaRef, ext: &str) -> Option<MediaRef> {
+        let p = Self::path_of(r).ok()?;
+        let name = format!("{}.{ext}", p.file_stem()?.to_string_lossy());
+        Some(MediaRef(format!("{SCHEME}{}", p.with_file_name(name).display())))
+    }
+
     fn location(&self, loc: Location, name: &str) -> Result<MediaRef, StorageError> {
         let dir = match loc {
             Location::Cache => &self.cache,

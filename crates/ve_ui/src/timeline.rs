@@ -31,6 +31,8 @@ const EDGE_PX: f32 = 6.0;
 const MARKER_PX: f32 = 5.0;
 /// The name strip along a clip's top; below it is the body.
 const STRIP_H: f32 = 15.0;
+/// A caption track's row: a line of text and the header's buttons.
+const CAPTION_H: f32 = 34.0;
 /// How close, in px, an edge must come to another to snap.
 const SNAP_PX: f32 = 8.0;
 /// Rows shorter than this hide clips' rubber bands.
@@ -81,16 +83,22 @@ struct Row {
 }
 
 fn rows(app: &EditorUi, seq: &Sequence) -> Vec<Row> {
+    let captions = (0..seq.tracks.len()).filter(|&i| seq.tracks[i].kind == TrackKind::Caption).rev();
     let video = (0..seq.tracks.len()).filter(|&i| seq.tracks[i].kind == TrackKind::Video).rev();
     let audio = (0..seq.tracks.len()).filter(|&i| seq.tracks[i].kind == TrackKind::Audio);
     let first_v = seq.tracks.iter().position(|t| t.kind == TrackKind::Video);
     let first_a = seq.tracks.iter().position(|t| t.kind == TrackKind::Audio);
     let mut top = 0.0;
-    video
+    captions
+        .chain(video)
         .chain(audio)
         .map(|i| {
             let t = &seq.tracks[i];
-            let default = if Some(i) == first_v || Some(i) == first_a { 58.0 } else { 46.0 };
+            let default = match t.kind {
+                TrackKind::Caption => CAPTION_H,
+                _ if Some(i) == first_v || Some(i) == first_a => 58.0,
+                _ => 46.0,
+            };
             let height = app.view.track_heights.get(&t.id).copied().unwrap_or(default);
             let r = Row { id: t.id, kind: t.kind, name: t.name.clone(), top, height };
             top += height + 1.0;
@@ -157,6 +165,9 @@ fn toolbar(ui: &mut Ui, app: &mut EditorUi) {
             }
             if ui.menu_item("Add Audio Track").clicked {
                 return Some(ve_model::TrackKind::Audio);
+            }
+            if ui.menu_item("Add Caption Track").clicked {
+                return Some(ve_model::TrackKind::Caption);
             }
             None
         });
@@ -567,7 +578,7 @@ fn surface(ui: &mut Ui, app: &mut EditorUi) {
     let r = ui.interact_drag(id);
     let rect = r.rect;
     let content_h = rows.last().map_or(0.0, |r| r.top + r.height + 1.0);
-    let end = seq.duration().as_seconds_f64() as f32 + 10.0;
+    let end = seq.extent().as_seconds_f64() as f32 + 10.0;
     let mut g = Geo {
         rect,
         track_x: rect.x + HEADER_W,
@@ -667,6 +678,11 @@ fn surface(ui: &mut Ui, app: &mut EditorUi) {
                 app.view.selection.clear();
             }
             Hit::Marker(id) => app.view.selected_marker = Some(id),
+            // "Add Caption Here" and "Export Captions" mean this track.
+            Hit::Header(track, _) | Hit::Empty(track) if seq.track(track).is_some_and(|(_, t)| t.kind == TrackKind::Caption) => {
+                app.view.selection.clear();
+                app.view.caption_track = Some(track);
+            }
             Hit::BandKey { clip, index, .. } => {
                 app.view.selection = vec![clip];
                 if let Some(tg) = snap_proj.find_clip(clip).and_then(|(s, ti, c)| bands::target(c, s.tracks[ti].kind)) {
@@ -754,6 +770,9 @@ fn surface(ui: &mut Ui, app: &mut EditorUi) {
                     app.view.drag = None;
                     app.open_sequence(sequence);
                     return;
+                }
+                if snap_proj.find_clip(clip).is_some_and(|(_, _, c)| c.caption().is_some()) {
+                    app.show_captions(true);
                 }
             }
             _ => {}
@@ -989,9 +1008,9 @@ fn press_tool(app: &mut EditorUi, proj: &Project, seq: &Sequence, g: &Geo, hit: 
 fn header_click(app: &mut EditorUi, seq: &Sequence, track: TrackId, x: f32, y: f32) {
     let Some((_, t)) = seq.track(track) else { return };
     let mut st = ve_engine::TrackState::of(t);
-    let video = t.kind == TrackKind::Video;
+    let audio = t.kind == TrackKind::Audio;
     // The second line of an audio header: the voice-over record button.
-    if !video && y >= HEADER_LINE2 {
+    if audio && y >= HEADER_LINE2 {
         if (84.0..104.0).contains(&x) {
             app.toggle_recording(track);
         } else if (106.0..146.0).contains(&x) {
@@ -1008,13 +1027,13 @@ fn header_click(app: &mut EditorUi, seq: &Sequence, track: TrackId, x: f32, y: f
             return;
         }
         x if (84.0..104.0).contains(&x) => {
-            if video {
-                st.enabled = !st.enabled
-            } else {
+            if audio {
                 st.muted = !st.muted
+            } else {
+                st.enabled = !st.enabled
             }
         }
-        x if (104.0..124.0).contains(&x) && !video => st.solo = !st.solo,
+        x if (104.0..124.0).contains(&x) && audio => st.solo = !st.solo,
         _ => return,
     }
     app.run(Command::SetTrackState { sequence: seq.id, track, state: st });
@@ -1056,6 +1075,7 @@ struct RowShot {
     name: FrameText,
     top: f32,
     height: f32,
+    /// Shown or not (an eye), rather than heard or not.
     video: bool,
     locked: bool,
     on: bool,
@@ -1108,6 +1128,7 @@ enum ClipKind {
     Audio,
     Title,
     Nest,
+    Caption,
 }
 
 fn tint_of(name: &str) -> Color {
@@ -1137,9 +1158,9 @@ impl Shot {
                 name: ui.frame_text(&row.name),
                 top: row.top,
                 height: row.height,
-                video: row.kind == TrackKind::Video,
+                video: row.kind != TrackKind::Audio,
                 locked: tr.locked,
-                on: if row.kind == TrackKind::Video { tr.enabled } else { !tr.muted },
+                on: if row.kind == TrackKind::Audio { !tr.muted } else { tr.enabled },
                 solo: tr.solo,
                 recording: app.engine.recording_track() == Some(row.id),
                 targeted: app.view.targeted.contains(&row.id),
@@ -1162,7 +1183,13 @@ impl Shot {
                 });
             }
             for c in &tr.clips {
+                // Off screen: nothing to prepare (a film has a thousand captions).
+                let (x0, x1) = (g.x_of(c.timeline_start), g.x_of(c.timeline_range().end()));
+                if x1 < g.track_x || x0 > g.track_x + g.view_w {
+                    continue;
+                }
                 let kind = match (&c.source, row.kind) {
+                    (ClipSource::Caption { .. }, _) | (_, TrackKind::Caption) => ClipKind::Caption,
                     (ClipSource::Generator { .. }, _) => ClipKind::Title,
                     (ClipSource::Sequence { .. }, _) => ClipKind::Nest,
                     (_, TrackKind::Video) => ClipKind::Video,
@@ -1206,7 +1233,11 @@ impl Shot {
                 };
                 // The name, with what is unusual about its timing, and the
                 // angle a multicam clip shows.
-                let mut label = c.name.clone();
+                let mut label = match c.caption() {
+                    Some(text) if text.trim().is_empty() => "(empty)".into(),
+                    Some(text) => text.split_whitespace().collect::<Vec<_>>().join(" "),
+                    None => c.name.clone(),
+                };
                 if let ClipSource::Sequence { angle: Some(a), .. } = &c.source {
                     label = format!("{label} · Angle {}", a + 1);
                 }
@@ -1385,8 +1416,25 @@ impl Shot {
             ClipKind::Audio => (REEL.audio_fill, REEL.audio_head),
             ClipKind::Title => (REEL.title_fill, REEL.title_head),
             ClipKind::Nest => (REEL.nest_fill, REEL.nest_head),
+            ClipKind::Caption => (REEL.caption_fill, REEL.caption_head),
         };
         let dim = if c.enabled { 1.0 } else { 0.45 };
+        if c.kind == ClipKind::Caption {
+            // Its text is what it is: across the whole of it.
+            p.rect(r, head.with_alpha(dim), 3.0);
+            p.rect(Rect::new(r.x, r.y, r.w, 3.0_f32.min(r.h)), fill.with_alpha(dim), 1.5);
+            if r.w > 14.0 {
+                let inner = r.shrink(5.0, 3.0, 4.0, 0.0);
+                if let Some(clip) = p.draw.clip().intersect(&inner) {
+                    p.draw.push_clip(clip);
+                    p.text_left(inner, self.size, REEL.clip_text, c.name);
+                    p.draw.pop_clip();
+                }
+            }
+            let border = if c.selected { REEL.selected } else { REEL.clip_border };
+            p.rect_bordered(r, Color::TRANSPARENT, 3.0, if c.selected { 2.0 } else { 1.0 }, border);
+            return;
+        }
         p.rect(r, fill.with_alpha(dim), 3.0);
         let strip = Rect::new(r.x, r.y, r.w, 15.0_f32.min(r.h));
         p.rect(strip, head.with_alpha(dim), 3.0);
@@ -1406,6 +1454,7 @@ impl Shot {
                 ClipKind::Title => p.rect(body.shrink(4.0, 3.0, 4.0, 3.0), Color::WHITE.with_alpha(0.10), 2.0),
                 ClipKind::Nest => nest_body(p, body),
                 ClipKind::Video => filmstrip(p, body, c.tint, &c.cells),
+                ClipKind::Caption => {}
             }
         }
         if let Some(b) = &c.band {
@@ -1660,6 +1709,7 @@ struct MenuInfo {
     clip_audio: bool,
     clip_linked: bool,
     is_nest: bool,
+    is_caption: bool,
     track_name: String,
     track_kind: Option<TrackKind>,
     can_delete_track: bool,
@@ -1682,9 +1732,10 @@ impl MenuInfo {
             clip_audio: kind == Some(TrackKind::Audio),
             clip_linked: selection.iter().any(|id| p.find_clip(*id).is_some_and(|(_, _, c)| c.link.is_some())),
             is_nest: clip.as_ref().is_some_and(|c| matches!(c.source, ClipSource::Sequence { .. })),
+            is_caption: clip.as_ref().is_some_and(|c| c.caption().is_some()),
             track_name: track.as_ref().map(|t| t.name.clone()).unwrap_or_default(),
             track_kind: kind,
-            can_delete_track: kind.is_some_and(|k| seq.tracks.iter().filter(|t| t.kind == k).count() > 1),
+            can_delete_track: kind.is_some_and(|k| k == TrackKind::Caption || seq.tracks.iter().filter(|t| t.kind == k).count() > 1),
             has_source,
         }
     }
@@ -1698,6 +1749,8 @@ enum Choice {
     Enable(bool),
     Unlink,
     OpenNest(ClipId),
+    EditCaption,
+    AddCaptionHere,
     TransitionDuration,
     RemoveTransition(ClipId, Edge),
     RemoveMarker(MarkerId),
@@ -1715,6 +1768,16 @@ fn menu_items(ui: &mut Ui, info: &MenuInfo, target: Hit, _at: Time) -> Option<Ch
         }
     };
     match target {
+        Hit::Clip { .. } if info.is_caption => {
+            item(ui, "Edit Caption…", true, Choice::EditCaption);
+            item(ui, "Split at Playhead", true, Choice::Do(A::SplitCaption));
+            item(ui, "Merge with Next", true, Choice::Do(A::MergeCaptions));
+            ui.menu_separator();
+            item(ui, if info.clip_on { "Disable" } else { "Enable" }, true, Choice::Enable(!info.clip_on));
+            ui.menu_separator();
+            item(ui, "Clear", true, Choice::Lift);
+            item(ui, "Ripple Delete", true, Choice::RippleDelete);
+        }
         Hit::Clip { clip, .. } => {
             item(ui, if info.clip_on { "Disable" } else { "Enable" }, true, Choice::Enable(!info.clip_on));
             item(ui, "Unlink", info.clip_linked, Choice::Unlink);
@@ -1754,8 +1817,16 @@ fn menu_items(ui: &mut Ui, info: &MenuInfo, target: Hit, _at: Time) -> Option<Ch
             item(ui, "Add Marker", true, Choice::Do(A::AddMarker));
         }
         Hit::Header(track, _) | Hit::Empty(track) => {
+            if info.track_kind == Some(TrackKind::Caption) {
+                if matches!(target, Hit::Empty(_)) {
+                    item(ui, "Add Caption Here", true, Choice::AddCaptionHere);
+                }
+                item(ui, "Export Captions…", true, Choice::Do(A::ExportCaptions));
+                ui.menu_separator();
+            }
             item(ui, "Add Video Track", true, Choice::Do(A::AddVideoTrack));
             item(ui, "Add Audio Track", true, Choice::Do(A::AddAudioTrack));
+            item(ui, "Add Caption Track", true, Choice::Do(A::AddCaptionTrack));
             ui.menu_separator();
             let label = format!("Delete Track {}", info.track_name);
             item(ui, &label, info.can_delete_track, Choice::Do(A::DeleteTrack(track)));
@@ -1768,6 +1839,7 @@ fn menu_items(ui: &mut Ui, info: &MenuInfo, target: Hit, _at: Time) -> Option<Ch
         Hit::Cut { .. } | Hit::HBar | Hit::VBar | Hit::Nothing => {
             item(ui, "Add Video Track", true, Choice::Do(A::AddVideoTrack));
             item(ui, "Add Audio Track", true, Choice::Do(A::AddAudioTrack));
+            item(ui, "Add Caption Track", true, Choice::Do(A::AddCaptionTrack));
         }
     }
     out
@@ -1801,13 +1873,10 @@ fn choose(app: &mut EditorUi, p: &Project, seq: &Sequence, c: Choice, at: Time) 
                 app.open_sequence(sequence);
             }
         }
+        Choice::EditCaption => app.show_captions(true),
+        Choice::AddCaptionHere => app.add_caption(at),
         // Effect Controls shows a selected transition's duration.
-        Choice::TransitionDuration => match app.dock.find_tab(|t| *t == crate::Tab::EffectControls) {
-            Some(at) => {
-                app.dock.focus_tab(at);
-            }
-            None => crate::dock::toggle_tab(&mut app.dock, crate::Tab::EffectControls),
-        },
+        Choice::TransitionDuration => app.wanted_tab = Some(crate::Tab::EffectControls),
         Choice::RemoveTransition(clip, edge) => app.remove_transition(clip, edge),
         Choice::RemoveMarker(id) => app.put_marker(id, None),
         Choice::MarkInHere | Choice::MarkOutHere => {

@@ -66,6 +66,8 @@ pub struct Reel {
     pub audio_head: Color,
     pub title_fill: Color,
     pub title_head: Color,
+    pub caption_fill: Color,
+    pub caption_head: Color,
     pub nest_fill: Color,
     pub nest_head: Color,
     pub wave: Color,
@@ -160,6 +162,8 @@ fn parse(src: &str) -> Result<(Theme, Reel), String> {
         audio_head: c("audio_head")?,
         title_fill: c("title_fill")?,
         title_head: c("title_head")?,
+        caption_fill: c("caption_fill")?,
+        caption_head: c("caption_head")?,
         nest_fill: c("nest_fill")?,
         nest_head: c("nest_head")?,
         wave: c("wave")?,
@@ -175,7 +179,7 @@ fn parse(src: &str) -> Result<(Theme, Reel), String> {
     let known = [
         "line", "inset", "chrome_deep", "chrome", "panel", "raised", "raised_hi", "tick", "label", "text_soft", "bright", "icon", "ruler_bg", "track_bg", "track_bg_alt",
         "track_head", "grid", "playhead", "band", "solo", "record", "in_out", "in_out_range", "timecode", "selected", "video_fill", "video_head", "audio_fill", "audio_head", "title_fill",
-        "title_head", "nest_fill", "nest_head", "wave", "clip_text", "clip_border", "transition", "transition_text", "badge", "meter_lo", "meter_mid", "meter_hi",
+        "title_head", "caption_fill", "caption_head", "nest_fill", "nest_head", "wave", "clip_text", "clip_border", "transition", "transition_text", "badge", "meter_lo", "meter_mid", "meter_hi",
     ];
     if let Some(k) = reel.keys().find(|k| !known.contains(&k.as_str())) {
         return Err(format!("[reel] has an unknown key `{k}`"));

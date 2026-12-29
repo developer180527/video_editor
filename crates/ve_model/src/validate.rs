@@ -39,6 +39,8 @@ pub enum ModelError {
     BadChannels(ClipId),
     #[error("in point after out point, or markers out of order")]
     BadMarks,
+    #[error("clip {0}: captions belong on caption tracks, and nothing else does")]
+    MisplacedCaption(ClipId),
     #[error("clip id {0} is used twice")]
     DuplicateClip(ClipId),
 }
@@ -116,7 +118,7 @@ pub fn validate(p: &Project) -> Result<(), ModelError> {
             match t.kind {
                 TrackKind::Audio => seen_audio = true,
                 TrackKind::Video if seen_audio => return Err(ModelError::TrackOrder),
-                TrackKind::Video => {}
+                TrackKind::Video | TrackKind::Caption => {}
             }
             for (i, c) in t.clips.iter().enumerate() {
                 if c.source_range.is_empty() {
@@ -124,6 +126,9 @@ pub fn validate(p: &Project) -> Result<(), ModelError> {
                 }
                 if c.timeline_start.ticks() < 0 {
                     return Err(ModelError::NegativeStart(c.id));
+                }
+                if c.caption().is_some() != (t.kind == TrackKind::Caption) {
+                    return Err(ModelError::MisplacedCaption(c.id));
                 }
                 match &c.source {
                     ClipSource::Asset { asset, audio_stream } => {
@@ -152,7 +157,7 @@ pub fn validate(p: &Project) -> Result<(), ModelError> {
                             return Err(ModelError::MissingAngle(c.id));
                         }
                     }
-                    ClipSource::Generator { .. } => {}
+                    ClipSource::Generator { .. } | ClipSource::Caption { .. } => {}
                 }
                 match &c.retime {
                     Retime::Speed(r) if r.num == 0 => return Err(ModelError::BadRetime(c.id)),

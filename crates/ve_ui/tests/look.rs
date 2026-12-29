@@ -1138,3 +1138,95 @@ fn title_templates_draw() {
     enc.write_header().unwrap().write_image_data(&sheet).unwrap();
 }
 
+
+/// Captions through the real UI: add one with its track, type in it (one
+/// undo step), pick another from the list, split, merge, restyle.
+#[test]
+fn captions_panel() {
+    let mut app = editor();
+    let mut ui = Ui::new(ve_ui::theme(), FONT).expect("font");
+    for _ in 0..4 {
+        frame(&mut ui, &mut app);
+    }
+    let tracks_before = app.engine.snapshot().active().unwrap().tracks.len();
+    let texts = |app: &EditorUi| -> Vec<String> {
+        let seq = app.engine.snapshot().active().unwrap().clone();
+        seq.tracks.iter().filter(|t| t.kind == TrackKind::Caption).flat_map(|t| t.clips.iter()).map(|c| c.caption().unwrap().to_string()).collect()
+    };
+    let step = |ui: &mut Ui, app: &mut EditorUi| {
+        for _ in 0..3 {
+            frame(ui, app);
+        }
+    };
+    press(&mut ui, &mut app, Key::C, Modifiers { logo: true, alt: true, ..Modifiers::NONE });
+    wait(&app.engine, |c| c.snapshot().active().unwrap().tracks.len() == tracks_before + 1);
+    step(&mut ui, &mut app);
+    // The cursor is in its text: type, letters that are tools elsewhere.
+    for ch in ["C", "u", "t", " ", "v", "b"] {
+        ui.push(InputEvent::Text(ch.into()));
+        frame(&mut ui, &mut app);
+    }
+    wait(&app.engine, |_| texts(&app) == ["Cut vb"]);
+    assert_eq!(app.view.tool, ve_ui::Tool::Select, "typing picks no tools");
+    app.engine.undo();
+    wait(&app.engine, |_| texts(&app) == [""]);
+    app.engine.redo();
+    wait(&app.engine, |_| texts(&app) == ["Cut vb"]);
+
+    // A film's worth from a file, on a track of their own.
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("captions-ui");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut srt = String::from("1\n00:00:00,500 --> 00:00:02,500\nWe left before sunrise,\nwhile the lake was still.\n\n2\n00:00:02,500 --> 00:00:04,000\nNobody said much, and nobody needed to say anything at all.\n\n3\n00:00:05,000 --> 00:00:08,000\n{\\an8}Santiago Atitlán, Guatemala\n\n");
+    for i in 0..1200 {
+        let s = 10 + i * 3;
+        srt.push_str(&format!("{}\n{:02}:{:02}:{:02},000 --> {:02}:{:02}:{:02},000\nLine {i}\n\n", i + 4, s / 3600, s / 60 % 60, s % 60, (s + 2) / 3600, (s + 2) / 60 % 60, (s + 2) % 60));
+    }
+    std::fs::write(dir.join("film.en.srt"), srt).unwrap();
+    app.engine.import(vec![dir.join("film.en.srt").to_string_lossy().into_owned()]);
+    wait(&app.engine, |_| texts(&app).len() == 1204);
+    let seq = app.engine.snapshot().active().unwrap().clone();
+    let track = seq.tracks.last().unwrap().clone();
+    assert_eq!(seq.duration(), Time::from_seconds(22), "as long as the film was");
+
+    app.view.selection = vec![track.clips[1].id];
+    app.engine.seek(Time::from_seconds_f64(3.25));
+    step(&mut ui, &mut app);
+    app.perform(&ve_ui::Action::SplitCaption);
+    wait(&app.engine, |_| texts(&app).len() == 1205);
+    assert_eq!(texts(&app)[2..4], ["Nobody said much, and nobody", "needed to say anything at all."]);
+    app.view.selection = vec![track.clips[1].id];
+    step(&mut ui, &mut app);
+    app.perform(&ve_ui::Action::MergeCaptions);
+    wait(&app.engine, |_| texts(&app).len() == 1204);
+
+    // A double-click on a caption in the timeline ("Santiago", 5 s to 8 s on
+    // the top row) opens the panel, from behind another, with the cursor in
+    // the caption's text.
+    let front = app.dock().find_tab(|t| *t == ve_ui::Tab::EffectControls).unwrap();
+    app.dock_mut().focus_tab(front);
+    app.view.selection.clear();
+    step(&mut ui, &mut app);
+    ui.push(InputEvent::PointerMoved { pos: Vec2::new(1400.0, 808.0) });
+    for pressed in [true, false, true, false] {
+        ui.push(InputEvent::PointerButton { button: PointerButton::Primary, pressed });
+        frame(&mut ui, &mut app);
+    }
+    step(&mut ui, &mut app);
+    ui.push(InputEvent::Text("!".into()));
+    frame(&mut ui, &mut app);
+    wait(&app.engine, |_| texts(&app)[3] == "!Santiago Atitlán, Guatemala");
+
+    // Building a frame with a film of captions stays quick.
+    let t = Instant::now();
+    for _ in 0..60 {
+        frame(&mut ui, &mut app);
+    }
+    eprintln!("a frame with 1204 captions: {:.2} ms", t.elapsed().as_secs_f64() * 1000.0 / 60.0);
+
+    app.engine.seek(Time::from_seconds(1));
+    app.view.selection = vec![track.clips[0].id];
+    render(&mut app, 2000, 1129, "captions-text.png", |_| {});
+    render(&mut app, 2000, 1129, "captions-style.png", |app| app.view.captions_tab = 1);
+    render(&mut app, 1194, 834, "captions-ipad.png", |app| app.view.captions_tab = 0);
+    render(&mut app, 2000, 1129, "captions-export.png", |app| app.view.dialog = Some(ve_ui::Dialog::ExportCaptions { track: track.id, format: 0 }));
+}

@@ -57,8 +57,43 @@ pub fn picture(id: &str, params: &[(String, Value)], w: u32, h: u32, scale: f32)
     });
     let mut c = cache.lock().unwrap();
     c.insert(0, (key, frame.clone()));
-    c.truncate(16);
+    // Whole pictures are large (33 MB in UHD): by weight, not by number.
+    // Captions make a new one every few seconds.
+    let mut bytes = 0;
+    let mut kept = 0;
+    c.retain(|(_, f)| {
+        bytes += f.width as usize * f.height as usize * 4;
+        kept += 1;
+        kept <= CACHE_MIN || (kept <= CACHE_MAX && bytes <= CACHE_BYTES)
+    });
     Some(frame)
+}
+
+/// The picture cache keeps this many whatever they weigh (a frame can show
+/// a few at once), and otherwise no more than these.
+const CACHE_MIN: usize = 3;
+const CACHE_MAX: usize = 16;
+const CACHE_BYTES: usize = 96 << 20;
+
+/// Whether the built-in font has every letter of `text` (spaces and invisible
+/// marks do not count); the first few it lacks otherwise.
+pub fn missing_letters(text: &str) -> Vec<char> {
+    let mut out: Vec<char> = Vec::new();
+    for ch in text.chars().filter(|c| !c.is_whitespace() && !invisible(*c)) {
+        if font().lookup_glyph_index(ch) == 0 && !out.contains(&ch) {
+            out.push(ch);
+            if out.len() == 8 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Marks that steer text without showing: joiners, directions, the BOM.
+/// Drawn, they would be the font's empty box.
+fn invisible(ch: char) -> bool {
+    ch.is_control() || matches!(ch, '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}')
 }
 
 /// [`picture`]'s pixels as straight RGBA8 rows (for a UI thumbnail).
@@ -115,8 +150,14 @@ pub struct TitleStyle {
     pub size: f32,
     pub color: [f32; 4],
     /// The anchor: the block's left edge, centre or right edge (by
-    /// `align`), at its vertical centre. `None`: the picture's centre.
+    /// `align`), at its vertical centre (or as `valign` says). `None`: the
+    /// picture's centre.
     pub position: Option<[f32; 2]>,
+    /// The anchor's height in the block: 0 its centre, 1 its foot, 2 its top.
+    pub valign: u32,
+    /// Lines longer than this (px) are broken between words. `None`: only
+    /// where the text breaks them.
+    pub wrap: Option<f32>,
     /// 0 left, 1 centre, 2 right.
     pub align: u32,
     /// Extra space between letters, thousandths of the size.
@@ -157,6 +198,11 @@ impl TitleStyle {
                 Some(Value::Vec2([x, y])) => Some([x as f32, y as f32]),
                 _ => None,
             },
+            valign: match get("valign") {
+                Some(Value::Choice(a)) => a.min(2),
+                _ => 0,
+            },
+            wrap: Some(f("wrap", 0.0)).filter(|w| *w > 0.0),
             align: match get("align") {
                 Some(Value::Choice(a)) => a.min(2),
                 _ => 1,
@@ -189,11 +235,18 @@ fn layout(s: &TitleStyle, scale: f32, picture: (f32, f32)) -> Layout {
     let ascent = metrics.map_or(size * 0.8, |m| m.ascent);
     let descent = metrics.map_or(-size * 0.2, |m| m.descent);
     let track = s.tracking / 1000.0 * size;
-    let lines: Vec<&str> = s.text.split('\n').collect();
     let width = |line: &str| {
-        let n = line.chars().count();
-        line.chars().map(|ch| f.metrics(ch, size).advance_width).sum::<f32>() + track * n.saturating_sub(1) as f32
+        let (mut w, mut n) = (0.0, 0usize);
+        for ch in line.chars().filter(|c| !invisible(*c)) {
+            w += f.metrics(ch, size).advance_width;
+            n += 1;
+        }
+        w + track * n.saturating_sub(1) as f32
     };
+    let mut lines: Vec<&str> = s.text.split('\n').collect();
+    if let Some(limit) = s.wrap {
+        lines = lines.into_iter().flat_map(|l| wrap(l, limit * scale, &width)).collect();
+    }
     let widths: Vec<f32> = lines.iter().map(|l| width(l)).collect();
     let block_w = widths.iter().cloned().fold(0.0, f32::max);
     // The block: its lines' spacing, with the last line's ascent to descent.
@@ -204,7 +257,11 @@ fn layout(s: &TitleStyle, scale: f32, picture: (f32, f32)) -> Layout {
         2 => px - block_w,
         _ => px - block_w / 2.0,
     };
-    let top = py - block_h / 2.0;
+    let top = match s.valign {
+        1 => py - block_h,
+        2 => py,
+        _ => py - block_h / 2.0,
+    };
     let mut glyphs = Vec::new();
     for (i, (line, lw)) in lines.iter().zip(&widths).enumerate() {
         let mut pen = match s.align {
@@ -213,12 +270,67 @@ fn layout(s: &TitleStyle, scale: f32, picture: (f32, f32)) -> Layout {
             _ => left + (block_w - lw) / 2.0,
         };
         let baseline = top + i as f32 * line_h + ascent;
-        for ch in line.chars() {
+        for ch in line.chars().filter(|c| !invisible(*c)) {
             glyphs.push((ch, pen, baseline));
             pen += f.metrics(ch, size).advance_width + track;
         }
     }
     Layout { glyphs, size, block: [left, top, block_w, block_h] }
+}
+
+/// `line` in as few lines as fit in `limit`, broken between words (inside
+/// one only where it is wider than the limit by itself) and evenly: two
+/// lines of much the same length read better than one full and one word.
+fn wrap<'a>(line: &'a str, limit: f32, width: &impl Fn(&str) -> f32) -> Vec<&'a str> {
+    let full = width(line);
+    if full <= limit {
+        return vec![line];
+    }
+    let lines = fill(line, limit, width);
+    // The narrowest limit that takes no more lines.
+    let (mut lo, mut hi) = (full / lines.len() as f32, limit);
+    let mut best = lines;
+    for _ in 0..8 {
+        let mid = (lo + hi) / 2.0;
+        let tried = fill(line, mid, width);
+        if tried.len() <= best.len() && tried.iter().all(|l| width(l) <= mid) {
+            best = tried;
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    best
+}
+
+/// `line` broken wherever the next word would pass `limit`.
+fn fill<'a>(line: &'a str, limit: f32, width: &impl Fn(&str) -> f32) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let (mut start, mut end) = (0, 0);
+    // Word ends: each space, and the end of the line.
+    let ends = line.char_indices().filter(|(_, c)| c.is_whitespace() && *c != '\u{a0}').map(|(i, _)| i).chain([line.len()]);
+    for e in ends {
+        if width(line[start..e].trim()) > limit && end > start {
+            out.push(line[start..end].trim());
+            start = end;
+        }
+        // One word wider than the limit: cut it to fit.
+        while width(line[start..e].trim()) > limit {
+            let word = &line[start..e];
+            let skip = word.len() - word.trim_start().len();
+            let cut = word.char_indices().map(|(i, _)| i).filter(|i| *i > skip).take_while(|i| width(word[..*i].trim()) <= limit).last();
+            let first = word[skip..].chars().next().map_or(0, char::len_utf8);
+            let cut = cut.unwrap_or(skip + first);
+            if cut >= word.len() {
+                break; // a single letter: as narrow as it gets
+            }
+            out.push(word[..cut].trim());
+            start += cut;
+        }
+        end = e;
+    }
+    out.push(line[start..].trim());
+    out
 }
 
 /// The title's text block in sequence pixels (x, y, w, h), padding and
@@ -315,32 +427,40 @@ fn title(w: u32, h: u32, s: &TitleStyle, scale: f32) -> Vec<u8> {
     let stroke = s.stroke.map_or(0.0, |(_, sw)| sw * scale);
     let (sh_dist, sh_soft) = s.shadow.map_or((0, 0), |(_, d, soft)| (px(d), px(soft)));
     let pad = s.boxed.map_or(0.0, |(_, p)| p * scale);
-    // Everything happens within the block, grown by what reaches past it.
+    // Everything happens within the block, grown by what reaches past it:
+    // the work, and the memory, are the text's and not the picture's.
     let margin = bold + stroke + (sh_dist + 2 * sh_soft) as f32 + pad + lay.size * 0.3 + 2.0;
-    let reg = Region::around(lay.block, margin, w, h);
+    let on = Region::around(lay.block, margin, w, h);
+    let (rw, rh) = (on.x1 - on.x0, on.y1 - on.y0);
+    let mut bytes = vec![0u8; wu * hu * 4];
+    if rw == 0 || rh == 0 {
+        return bytes;
+    }
+    let reg = Region { x0: 0, y0: 0, x1: rw, y1: rh };
+    let (ox, oy) = (on.x0 as f32, on.y0 as f32);
 
     // The text's coverage.
-    let mut mask = vec![0f32; wu * hu];
+    let mut mask = vec![0f32; rw * rh];
     for &(ch, pen, baseline) in &lay.glyphs {
         let (m, cov) = f.rasterize(ch, lay.size);
-        let x0 = (pen + m.xmin as f32).round() as i64;
-        let y0 = (baseline - m.height as f32 - m.ymin as f32).round() as i64;
+        let x0 = (pen + m.xmin as f32).round() as i64 - on.x0 as i64;
+        let y0 = (baseline - m.height as f32 - m.ymin as f32).round() as i64 - on.y0 as i64;
         for gy in 0..m.height {
             for gx in 0..m.width {
                 let (x, y) = (x0 + gx as i64, y0 + gy as i64);
-                if x < 0 || y < 0 || x >= w as i64 || y >= h as i64 {
+                if x < 0 || y < 0 || x >= rw as i64 || y >= rh as i64 {
                     continue;
                 }
-                let i = y as usize * wu + x as usize;
+                let i = y as usize * rw + x as usize;
                 mask[i] = mask[i].max(cov[gy * m.width + gx] as f32 / 255.0);
             }
         }
     }
-    let fill = dilate_by(&mask, wu, reg, bold);
-    let outline = s.stroke.map(|_| dilate_by(&fill, wu, reg, stroke));
+    let fill = dilate_by(&mask, rw, reg, bold);
+    let outline = s.stroke.map(|_| dilate_by(&fill, rw, reg, stroke));
 
     // Composite, premultiplied, in display-encoded values.
-    let mut out = vec![[0f32; 4]; wu * hu];
+    let mut out = vec![[0f32; 4]; rw * rh];
     let over = |dst: &mut [f32; 4], c: [f32; 4], a: f32| {
         let a = (a * c[3]).clamp(0.0, 1.0);
         let rgb = [c[0].clamp(0.0, 1.0), c[1].clamp(0.0, 1.0), c[2].clamp(0.0, 1.0)];
@@ -350,59 +470,52 @@ fn title(w: u32, h: u32, s: &TitleStyle, scale: f32) -> Vec<u8> {
         dst[3] = a + dst[3] * (1.0 - a);
     };
     if let Some((c, _)) = s.boxed {
-        let b = [lay.block[0] - pad, lay.block[1] - pad, lay.block[2] + 2.0 * pad, lay.block[3] + 2.0 * pad];
-        let r = Region::around(b, 0.0, w, h);
+        let b = [lay.block[0] - pad - ox, lay.block[1] - pad - oy, lay.block[2] + 2.0 * pad, lay.block[3] + 2.0 * pad];
+        let r = Region::around(b, 0.0, rw as u32, rh as u32);
         for y in r.y0..r.y1 {
             for x in r.x0..r.x1 {
                 // Soft edges: partial coverage at the rectangle's sides.
                 let cx = ((x as f32 + 1.0).min(b[0] + b[2]) - (x as f32).max(b[0])).clamp(0.0, 1.0);
                 let cy = ((y as f32 + 1.0).min(b[1] + b[3]) - (y as f32).max(b[1])).clamp(0.0, 1.0);
-                over(&mut out[y * wu + x], c, cx * cy);
+                over(&mut out[y * rw + x], c, cx * cy);
             }
         }
     }
     if let Some((c, _, _)) = s.shadow {
         let src = outline.as_ref().unwrap_or(&fill);
-        let soft = blur(src, wu, reg, sh_soft);
+        let soft = blur(src, rw, reg, sh_soft);
         // Down and to the right, at 45°.
         let d = (sh_dist as f32 / std::f32::consts::SQRT_2).round() as usize;
-        for y in reg.y0..reg.y1 {
-            for x in reg.x0..reg.x1 {
-                if x >= reg.x0 + d && y >= reg.y0 + d {
-                    let a = soft[(y - d) * wu + (x - d)];
-                    if a > 0.0 {
-                        over(&mut out[y * wu + x], c, a);
-                    }
-                }
-            }
-        }
-    }
-    if let (Some((c, _)), Some(o)) = (s.stroke, &outline) {
-        for y in reg.y0..reg.y1 {
-            for x in reg.x0..reg.x1 {
-                let a = o[y * wu + x];
+        for y in d..rh {
+            for x in d..rw {
+                let a = soft[(y - d) * rw + (x - d)];
                 if a > 0.0 {
-                    over(&mut out[y * wu + x], c, a);
+                    over(&mut out[y * rw + x], c, a);
                 }
             }
         }
     }
-    for y in reg.y0..reg.y1 {
-        for x in reg.x0..reg.x1 {
-            let a = fill[y * wu + x];
-            if a > 0.0 {
-                over(&mut out[y * wu + x], s.color, a);
+    let mut lay_on = |mask: &[f32], c: [f32; 4]| {
+        for (px, a) in out.iter_mut().zip(mask) {
+            if *a > 0.0 {
+                over(px, c, *a);
             }
         }
+    };
+    if let (Some((c, _)), Some(o)) = (s.stroke, &outline) {
+        lay_on(o, c);
     }
+    lay_on(&fill, s.color);
     // Straight alpha, as the picture is uploaded.
-    let mut bytes = vec![0u8; wu * hu * 4];
-    for (i, p) in out.iter().enumerate() {
-        if p[3] > 0.0 {
-            for k in 0..3 {
-                bytes[i * 4 + k] = (p[k] / p[3] * 255.0).round().clamp(0.0, 255.0) as u8;
+    for (y, row) in out.chunks_exact(rw).enumerate() {
+        let at = ((on.y0 + y) * wu + on.x0) * 4;
+        for (p, px) in row.iter().zip(bytes[at..at + rw * 4].as_chunks_mut::<4>().0) {
+            if p[3] > 0.0 {
+                for k in 0..3 {
+                    px[k] = (p[k] / p[3] * 255.0).round().clamp(0.0, 255.0) as u8;
+                }
+                px[3] = (p[3] * 255.0).round() as u8;
             }
-            bytes[i * 4 + 3] = (p[3] * 255.0).round() as u8;
         }
     }
     bytes
@@ -504,5 +617,26 @@ mod tests {
         }
         assert_eq!(alpha(&plain, cx + 8, cy + 8), 0);
         assert!(alpha(&shadowed, cx + 8, cy + 8) > 60, "a shadow down-right");
+    }
+
+    #[test]
+    fn long_lines_break_evenly_between_words() {
+        // A letter is one wide.
+        let w = |s: &str| s.chars().count() as f32;
+        assert_eq!(wrap("one two three four", 40.0, &w), ["one two three four"]);
+        // Not "aaaa bbbb cccc" / "dddd".
+        assert_eq!(wrap("aaaa bbbb cccc dddd", 15.0, &w), ["aaaa bbbb", "cccc dddd"]);
+        // A word too long for a line is cut; the rest stays whole.
+        let cut = wrap("ab abcdefghijkl cd", 5.0, &w);
+        assert!(cut.iter().all(|l| w(l) <= 5.0), "{cut:?}");
+        assert_eq!(cut.concat().replace(' ', ""), "ababcdefghijklcd");
+        assert_eq!(wrap("你好世界", 1.0, &w), ["你", "好", "世", "界"]);
+        assert_eq!(wrap("你好", 0.1, &w).concat(), "你好", "narrower than a letter: still ends");
+    }
+
+    #[test]
+    fn letters_the_font_lacks_are_known() {
+        assert!(missing_letters("Čau, привет, γειά — “ok” ♪\u{200e}\u{feff}").iter().all(|c| *c == '♪'));
+        assert_eq!(missing_letters("ok 你好你"), ['你', '好']);
     }
 }

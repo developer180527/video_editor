@@ -137,6 +137,8 @@ impl Resolver<'_> {
                 };
                 (source, seq_size, Some(plugin.clone()))
             }
+            // (A caption reaches here as the title that draws it.)
+            ClipSource::Caption { .. } => return None,
             ClipSource::Sequence { sequence, angle } => {
                 let nested = self.project.sequences.get(sequence)?.clone();
                 let quality = Quality { scale: self.scale, use_proxies: self.proxies };

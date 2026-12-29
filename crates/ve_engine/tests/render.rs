@@ -578,3 +578,73 @@ fn an_export_survives_the_background() {
         assert!(diff < 3.0, "frame {i} differs by {diff:.1} levels");
     }
 }
+
+/// Captions burnt into an export, or in files beside it: the picture has
+/// them or is clean, the files are timed from the export's start, and no
+/// file of the user's is written over.
+#[test]
+fn captions_burn_in_or_go_beside() {
+    use ve_engine::{caption_edit, captions::Cue, CaptionFormat, ExportCaptions};
+    use ve_ports::{MediaBackend, Resolved};
+    if std::env::var_os("VE_NO_GPU").is_some() {
+        return eprintln!("skipped: VE_NO_GPU");
+    }
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { force_fallback_adapter: std::env::var_os("VE_GPU_FALLBACK").is_some(), ..Default::default() })) else { return eprintln!("skipped: no GPU") };
+    let gpu = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("captions-export");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("clean.en.srt"), "the user's own").unwrap();
+
+    let mut e = Engine::new(platform_headless::platform(&dir, Arc::new(media_ffmpeg::Ffmpeg::new())));
+    e.new_project("t");
+    let s = Time::from_seconds_f64;
+    // Ten seconds of black, of which 1 s to 1.5 s is exported.
+    let snap = e.snapshot();
+    let seq = snap.active().unwrap().clone();
+    let mut matte = ve_engine::make_generator_clip(e.plugins(), &seq.format, &ve_engine::intrinsic::plugin_ref(ve_engine::intrinsic::COLOR_MATTE), s(10.0)).unwrap();
+    let fx = Arc::make_mut(matte.effects.iter_mut().next().unwrap());
+    fx.params.insert("color".into(), Param::Constant(Value::Color([0.0, 0.0, 0.0, 1.0])));
+    e.execute(edit::overwrite(&snap, seq.id, Time::ZERO, &[(seq.tracks[0].id, Arc::new(matte))]).unwrap()).unwrap();
+    e.execute(ve_engine::Command::SetMarks { owner: ve_engine::MarksOwner::Sequence(seq.id), marks: Marks { in_point: Some(s(1.0)), out_point: Some(s(1.5)), ..Default::default() } }).unwrap();
+    let cue = |a: f64, b: f64, text: &str| Cue { range: ve_time::TimeRange::from_bounds(s(a), s(b)), text: text.into(), place: None };
+    let settings = CaptionSettings { language: "en".into(), ..Default::default() };
+    let (_, add) = caption_edit::add_track(&e.snapshot(), seq.id, settings, &[cue(0.5, 1.25, "MMMM MMMM MMMM"), cue(1.25, 4.0, "Later")]).unwrap();
+    e.execute(add).unwrap();
+
+    let client = e.spawn(Arc::new(|| {}));
+    client.enable_jobs(gpu, None);
+    let out = |n: &str| MediaRef(format!("file:{}", dir.join(n).display()));
+    let burnt = client.queue_export(ExportPreset::ProResMov, out("burnt.mov"));
+    let clean = client.queue_export_with(ExportPreset::ProResMov, out("clean.mov"), ExportCaptions::File(CaptionFormat::Srt));
+    wait_idle(client.jobs());
+    let job = |id| client.jobs().list().into_iter().find(|j| j.id == id).unwrap();
+    assert_eq!((job(burnt).state, job(clean).state), (JobState::Done, JobState::Done));
+    assert_eq!(job(clean).detail, "with clean.2.en.srt");
+    assert_eq!(std::fs::read_to_string(dir.join("clean.en.srt")).unwrap(), "the user's own");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("clean.2.en.srt")).unwrap(),
+        "1\n00:00:00,000 --> 00:00:00,250\nMMMM MMMM MMMM\n\n2\n00:00:00,250 --> 00:00:00,500\nLater\n\n"
+    );
+    assert!(!dir.join("burnt.en.srt").exists());
+
+    // White text low in the middle of the first frame, or none anywhere.
+    let ff = media_ffmpeg::Ffmpeg::new();
+    let bright = |name: &str| {
+        let r = Resolved { path: Some(dir.join(name)), guard: Box::new(()) };
+        let mut d = ff.open_video(&r).unwrap();
+        let f = d.next_frame().unwrap().unwrap();
+        let (w, h) = (f.width as usize, f.height as usize);
+        let ve_ports::CpuPlanes { planes, strides } = f.data.cpu().unwrap();
+        // 10-bit luma, as either end of 16 bits holds it.
+        let wide = strides[0] >= w * 2;
+        let luma = |x: usize, y: usize| if wide { u16::from_le_bytes([planes[0][y * strides[0] + x * 2], planes[0][y * strides[0] + x * 2 + 1]]) as u32 } else { planes[0][y * strides[0] + x] as u32 };
+        let black = luma(4, 4);
+        let lit = |y0: usize, y1: usize| (y0..y1).step_by(2).map(|y| (0..w).step_by(2).filter(|x| luma(*x, y) > black * 4).count()).sum::<usize>();
+        (lit(0, h * 3 / 4), lit(h * 3 / 4, h))
+    };
+    let (above, below) = bright("burnt.mov");
+    assert!(above == 0 && below > 500, "burnt in at the foot: {above}, {below}");
+    assert_eq!(bright("clean.mov"), (0, 0), "a clean picture");
+}

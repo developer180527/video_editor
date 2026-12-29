@@ -79,6 +79,12 @@ pub trait Storage: Send + Sync {
     fn list(&self, _loc: Location, _folder: &str) -> Result<Vec<Listed>, StorageError> {
         Ok(Vec::new())
     }
+    /// A file beside `r`, called the same but for its extension: `ext`
+    /// ("en.srt" beside "film.mp4" is "film.en.srt"). `None` where files
+    /// have no neighbours.
+    fn beside(&self, _r: &MediaRef, _ext: &str) -> Option<MediaRef> {
+        None
+    }
     /// Lock the file `r` (made if need be) against other running copies of
     /// the app, until the guard is dropped or the app ends — however it
     /// ends. `None`: another copy has it.

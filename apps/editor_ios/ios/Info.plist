@@ -17,6 +17,24 @@
     <!-- Exports that run on in the background; see crates/platform_ios/src/background.rs. -->
     <key>BGTaskSchedulerPermittedIdentifiers</key>
     <array><string>org.ve.videoeditor.export</string></array>
+    <!-- Caption files, which iPadOS has no names for: the importer asks for these. -->
+    <key>UTImportedTypeDeclarations</key>
+    <array>
+        <dict>
+            <key>UTTypeIdentifier</key><string>org.ve.subrip</string>
+            <key>UTTypeDescription</key><string>SubRip captions</string>
+            <key>UTTypeConformsTo</key><array><string>public.text</string></array>
+            <key>UTTypeTagSpecification</key>
+            <dict><key>public.filename-extension</key><array><string>srt</string></array></dict>
+        </dict>
+        <dict>
+            <key>UTTypeIdentifier</key><string>org.w3.webvtt</string>
+            <key>UTTypeDescription</key><string>WebVTT captions</string>
+            <key>UTTypeConformsTo</key><array><string>public.text</string></array>
+            <key>UTTypeTagSpecification</key>
+            <dict><key>public.filename-extension</key><array><string>vtt</string></array></dict>
+        </dict>
+    </array>
     <key>UIFileSharingEnabled</key><true/>
     <key>LSSupportsOpeningDocumentsInPlace</key><true/>
     <!-- iOS requires the scene lifecycle; see crates/platform_winit/src/ios_scene.rs. -->

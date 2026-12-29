@@ -18,8 +18,8 @@ use ve_ui::{Action, EditorUi, Entry, HostRequest, WindowAction, WindowControls, 
 
 struct App {
     ui: EditorUi,
-    /// What the open media picker is for when it is not an import (the
-    /// dialog itself does not say).
+    /// What the open file dialog is for when it is not the usual — an
+    /// import, an export (the dialog itself does not say).
     pick: Option<HostRequest>,
     /// The actions behind the system menu bar's item ids.
     menu_actions: Vec<Action>,
@@ -180,9 +180,17 @@ impl ShellApp for App {
                     self.pick = Some(r);
                     FileDialog::OpenMedia
                 }
+                HostRequest::ExportCaptions { ref default_name, ref extension } => {
+                    let d = FileDialog::SaveMedia { default_name: default_name.clone(), extension: extension.clone() };
+                    self.pick = Some(r);
+                    d
+                }
                 HostRequest::OpenProject => FileDialog::OpenProject,
                 HostRequest::SaveProjectAs => FileDialog::SaveProject { default_name: format!("{}.veproj", self.ui.project_name()) },
-                HostRequest::ExportAs { default_name, extension } => FileDialog::SaveMedia { default_name, extension },
+                HostRequest::ExportAs { default_name, extension } => {
+                    self.pick = None;
+                    FileDialog::SaveMedia { default_name, extension }
+                }
             });
         }
     }
@@ -214,13 +222,14 @@ impl ShellApp for App {
     }
 
     fn dialog_result(&mut self, dialog: FileDialog, paths: Vec<PathBuf>) {
-        let purpose = if matches!(dialog, FileDialog::OpenMedia) { self.pick.take() } else { None };
+        let purpose = if matches!(dialog, FileDialog::OpenMedia | FileDialog::SaveMedia { .. }) { self.pick.take() } else { None };
         if paths.is_empty() {
             return;
         }
         match purpose {
             Some(HostRequest::AttachProxy(asset)) => return self.ui.attach_proxy(asset, &paths[0]),
             Some(HostRequest::RelinkMedia(asset)) => return self.ui.relink(asset, &paths[0]),
+            Some(HostRequest::ExportCaptions { .. }) => return self.ui.write_captions(&paths[0]),
             _ => {}
         }
         let e = &self.ui.engine;

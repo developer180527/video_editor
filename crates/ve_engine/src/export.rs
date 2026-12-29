@@ -12,11 +12,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ve_media::{Mixer, VideoPool};
-use ve_model::{MediaRef, Snapshot};
+use ve_model::{MediaRef, Project, Snapshot, Track, TrackKind};
 use ve_plugin_host::Registry;
-use ve_ports::{AudioBlock, ColorTags, EncoderSettings, FrameData, PixelFormat, Platform, VideoFrame};
+use ve_ports::{AudioBlock, ColorTags, EncoderSettings, FrameData, PixelFormat, Platform, Storage, VideoFrame};
 use ve_render::{Compositor, Quality};
-use ve_time::Time;
+use ve_time::{Time, TimeRange};
 
 /// What an export is encoded as. Video is Rec.709 at the sequence's size
 /// and rate; audio is AAC, 48 kHz stereo.
@@ -132,6 +132,94 @@ impl ExportPreset {
             _ => "10-bit 4:2:2, intra-frame: large files, light to edit.".into(),
         }
     }
+}
+
+/// What an export does with the sequence's captions (the tracks that are
+/// switched on). Captions inside a nested sequence are part of its picture
+/// and always drawn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ExportCaptions {
+    /// Drawn into the picture, as the monitor shows them.
+    #[default]
+    Burn,
+    /// A file beside the video for each track, which players and sites load
+    /// with it; the picture is left clean.
+    File(crate::CaptionFormat),
+    /// Left out.
+    None,
+}
+
+impl ExportCaptions {
+    pub const ALL: [ExportCaptions; 4] =
+        [ExportCaptions::Burn, ExportCaptions::File(crate::CaptionFormat::Srt), ExportCaptions::File(crate::CaptionFormat::Vtt), ExportCaptions::None];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ExportCaptions::Burn => "Burn into the video",
+            ExportCaptions::File(crate::CaptionFormat::Srt) => "Separate SRT file",
+            ExportCaptions::File(crate::CaptionFormat::Vtt) => "Separate WebVTT file",
+            ExportCaptions::None => "Leave out",
+        }
+    }
+
+    /// The project as this export draws it.
+    pub(crate) fn picture_of(self, project: Snapshot) -> Snapshot {
+        let Some(seq) = project.active().filter(|_| self != ExportCaptions::Burn) else { return project };
+        let mut seq = (**seq).clone();
+        for t in seq.tracks.iter_mut().filter(|t| t.kind == TrackKind::Caption) {
+            Arc::make_mut(t).enabled = false;
+        }
+        let mut p = (*project).clone();
+        p.sequences.insert(seq.id, Arc::new(seq));
+        Arc::new(p)
+    }
+
+    /// Write the caption files that go with a video exported to `out`:
+    /// "film.srt" — or "film.en.srt", when the track's language is known, and
+    /// "film.C2.srt" when several tracks would be called the same. Files that
+    /// hold something else are never replaced. Returns what they are called.
+    pub(crate) fn write_files(self, project: &Project, storage: &dyn Storage, out: &MediaRef) -> Result<Vec<String>, String> {
+        let (ExportCaptions::File(format), Some(seq)) = (self, project.active()) else { return Ok(Vec::new()) };
+        let rate = seq.format.rate;
+        let marked = seq.marks.range(seq.duration());
+        // The video starts on a frame; so do its captions' times.
+        let range = TimeRange::from_bounds(rate.frame_to_time(marked.start.to_frame(rate)), marked.end());
+        let tracks: Vec<_> = seq.tracks.iter().filter(|t| t.kind == TrackKind::Caption && t.enabled && !t.clips.is_empty()).collect();
+        let language = |t: &Track| t.captions.as_ref().map(|c| c.language.trim().replace(['/', '\\', ':'], "-")).unwrap_or_default();
+        let mut names = Vec::new();
+        for t in &tracks {
+            let lang = language(t);
+            let alone = tracks.iter().filter(|o| language(o) == lang).count() == 1;
+            let tag = match (lang.is_empty(), alone) {
+                (true, true) => String::new(),
+                (true, false) => format!("{}.", t.name),
+                (false, true) => format!("{lang}."),
+                (false, false) => format!("{}.{lang}.", t.name),
+            };
+            let style = t.captions.as_ref().map(|c| c.style.place).unwrap_or_default();
+            let text = crate::captions::write(&crate::captions::within(crate::captions::cues(t), range), format, style);
+            let mut n = 1;
+            let to = loop {
+                let ext = if n == 1 { format!("{tag}{}", format.extension()) } else { format!("{n}.{tag}{}", format.extension()) };
+                let to = storage.beside(out, &ext).ok_or("caption files cannot be written there")?;
+                if storage.resolve(&to).is_err() || holds(storage, &to, &text) {
+                    break to;
+                }
+                n += 1;
+            };
+            storage.write_atomic(&to, text.as_bytes()).map_err(|e| e.to_string())?;
+            names.push(storage.display_name(&to));
+        }
+        Ok(names)
+    }
+}
+
+/// Whether `file` already is exactly `text`.
+fn holds(storage: &dyn Storage, file: &MediaRef, text: &str) -> bool {
+    use std::io::Read;
+    let mut old = Vec::new();
+    let Ok(r) = storage.open_read(file) else { return false };
+    r.take(text.len() as u64 + 1).read_to_end(&mut old).is_ok() && old == text.as_bytes()
 }
 
 /// A running export, shared with whoever shows its progress.

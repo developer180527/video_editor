@@ -449,7 +449,7 @@ impl Mixer {
                 mixer.plugins = self.plugins.clone();
                 Ok(Source::Nested { sequence: *sequence, mixer: Box::new(mixer) })
             }
-            ClipSource::Generator { .. } => Err("generators make no sound".into()),
+            ClipSource::Generator { .. } | ClipSource::Caption { .. } => Err("nothing to hear in it".into()),
         }
     }
 }

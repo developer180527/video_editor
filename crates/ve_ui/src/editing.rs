@@ -110,7 +110,7 @@ impl EditorUi {
                 self.open_sequence(sequence);
                 self.seek(media);
             }
-            ClipSource::Generator { .. } => self.errors.push("A generated clip has no source to match.".into()),
+            ClipSource::Generator { .. } | ClipSource::Caption { .. } => self.errors.push("A generated clip has no source to match.".into()),
         }
     }
 

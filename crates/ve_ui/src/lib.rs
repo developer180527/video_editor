@@ -14,6 +14,7 @@ mod editing;
 mod effects;
 mod features;
 mod bands;
+mod captions_panel;
 mod graph;
 mod jobs_panel;
 mod keys;
@@ -63,6 +64,8 @@ pub enum HostRequest {
     OpenProject,
     /// Ask where to export; answer with [`EditorUi::start_export`].
     ExportAs { default_name: String, extension: String },
+    /// Ask where to write a caption file; answer with [`EditorUi::write_captions`].
+    ExportCaptions { default_name: String, extension: String },
     /// Pick a file to be `asset`'s proxy; answer with [`EditorUi::attach_proxy`].
     AttachProxy(AssetId),
     /// Pick the file `asset` now lives at; answer with [`EditorUi::relink`].
@@ -221,6 +224,9 @@ pub struct View {
     /// Essential Graphics: 0 Browse, 1 Edit; the selected template.
     pub graphics_tab: usize,
     pub template: usize,
+    /// Captions: 0 the text, 1 the style; and the track they are of.
+    pub captions_tab: usize,
+    pub caption_track: Option<TrackId>,
     /// Which scope the Scopes panel shows.
     pub scope: ve_render::scopes::ScopeKind,
     /// A fader or pan knob being dragged: the track and its live values.
@@ -325,6 +331,20 @@ pub struct EditorUi {
     pub(crate) graphics_wanted: bool,
     /// Template pictures, by template index.
     pub(crate) template_tex: Vec<Option<(wgpu::Texture, TextureId)>>,
+    /// A panel to bring forward (or open) once the panels are drawn: while
+    /// they are, the dock is lent out and changes to it would be lost.
+    pub(crate) wanted_tab: Option<Tab>,
+    /// What an export does with captions (an index into `ExportCaptions::ALL`).
+    pub(crate) export_captions: usize,
+    /// The caption being typed in, as typed: the document follows a moment
+    /// later, and the field must not go back to it meanwhile.
+    pub(crate) caption_text: Option<(ClipId, String)>,
+    /// Put the cursor in the caption's text field once it is there.
+    pub(crate) caption_focus: bool,
+    /// The caption the list last scrolled to.
+    pub(crate) caption_shown: Option<ClipId>,
+    /// The track and format an open save dialog is for.
+    pub(crate) caption_file: Option<(TrackId, ve_engine::CaptionFormat)>,
     /// Typing in a title's text: one undo step per stretch of typing.
     pub(crate) text_gesture: Option<(ClipId, u64)>,
     /// A colour being picked: one undo step until the picker closes.
@@ -387,6 +407,8 @@ impl EditorUi {
                 graph_scale: None,
                 graphics_tab: 0,
                 template: 0,
+                captions_tab: 0,
+                caption_track: None,
                 scope: Default::default(),
                 track_drag: None,
             },
@@ -443,6 +465,12 @@ impl EditorUi {
             monitor_rect: None,
             graphics_wanted: false,
             template_tex: Vec::new(),
+            wanted_tab: None,
+            export_captions: 0,
+            caption_text: None,
+            caption_focus: false,
+            caption_shown: None,
+            caption_file: None,
             text_gesture: None,
             color_gesture: None,
             errors: Vec::new(),
@@ -735,7 +763,8 @@ impl EditorUi {
         if p.extension().is_none() {
             p.set_extension(preset.extension());
         }
-        self.engine.queue_export(preset, MediaRef(format!("file:{}", p.display())));
+        let captions = ve_engine::ExportCaptions::ALL.get(self.export_captions).copied().unwrap_or_default();
+        self.engine.queue_export_with(preset, MediaRef(format!("file:{}", p.display())), captions);
         self.notes.push(format!("Export of {} queued — see the Jobs panel", p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
     }
 
@@ -748,6 +777,9 @@ impl EditorUi {
         let opts = ModalOptions { width: 420.0, ..Default::default() };
         let presets: Vec<&str> = ve_engine::ExportPreset::ALL.iter().map(|p| p.label()).collect();
         let mut preset = self.export_preset;
+        // Only when there are captions to ask about: what the monitor shows.
+        let has_captions = seq.as_ref().is_some_and(|s| s.tracks.iter().any(|t| t.kind == TrackKind::Caption && t.enabled && !t.clips.is_empty()));
+        let mut captions = self.export_captions;
         let r = ui.modal("export", "Export Settings", &opts, |ui| {
             match &seq {
                 Some(s) => {
@@ -763,6 +795,11 @@ impl EditorUi {
                 ui.label_muted(&p.summary(s.format.width, s.format.height, s.format.rate.as_f64()));
             }
             ui.label_muted("Video is encoded in Rec.709; audio as AAC, 48 kHz stereo.");
+            if has_captions {
+                ui.space(6.0);
+                ui.label_muted("Captions");
+                ui.combo("Captions", &mut captions, &ve_engine::ExportCaptions::ALL.map(|c| c.label()));
+            }
             ui.space(10.0);
             ui.row(|ui| {
                 ui.flex();
@@ -770,6 +807,7 @@ impl EditorUi {
             })
         });
         self.export_preset = preset;
+        self.export_captions = captions;
         let (cancel, go) = r.inner;
         if cancel || r.cancelled || r.clicked_outside {
             self.show_export = false;
@@ -1079,8 +1117,10 @@ impl EditorUi {
                 }
             }
             for e in self.engine.drain_events() {
-                if let Event::Error(msg) = e {
-                    self.errors.push(msg);
+                match e {
+                    Event::Error(msg) => self.errors.push(msg),
+                    Event::Note(msg) => self.notes.push(msg),
+                    _ => {}
                 }
             }
             for msg in self.errors.drain(..) {
@@ -1110,6 +1150,10 @@ impl EditorUi {
             dock.show(ui, surface, &mut viewer);
             dock.config.tab_bar_padding = padding;
             self.dock = dock;
+            if let Some(tab) = self.wanted_tab.take() {
+                dock::show_tab(&mut self.dock, tab);
+                ui.request_repaint();
+            }
         });
         if surface != SurfaceId::MAIN {
             if let WindowControls::Drawn { maximized } = frame.controls {
@@ -1223,9 +1267,11 @@ impl EditorUi {
 
         if cmd_shift(ui, Key::Z) {
             (self.pending_marks, self.pending_band) = (None, None);
+            self.caption_text = None;
             self.engine.redo();
         } else if cmd(ui, Key::Z) {
             (self.pending_marks, self.pending_band) = (None, None);
+            self.caption_text = None;
             self.engine.undo();
         }
         if cmd(ui, Key::I) {
@@ -1252,6 +1298,9 @@ impl EditorUi {
             self.apply_default_transition(TrackKind::Audio);
         } else if cmd(ui, Key::D) {
             self.apply_default_transition(TrackKind::Video);
+        }
+        if ui.consume_shortcut(Shortcut::plain(Key::C).logo().alt()) || ui.consume_shortcut(Shortcut::plain(Key::C).ctrl().alt()) {
+            self.add_caption(self.playhead);
         }
         if ui.consume_shortcut(Shortcut::plain(Key::X).alt()) {
             self.clear_in_out();
@@ -1337,7 +1386,11 @@ impl EditorUi {
         if key(ui, Key::ArrowUp) || key(ui, Key::ArrowDown) {
             let up = ui.key_pressed(Key::ArrowUp);
             if let Some(seq) = self.snap().active() {
-                let pts = ve_engine::edit::snap_points(seq, &[], Time::MAX);
+                // Edit points of the film; captions' too only while a caption
+                // track is targeted (a film has a thousand).
+                let mut cuts = (**seq).clone();
+                cuts.tracks.retain(|t| t.kind != TrackKind::Caption || self.view.targeted.contains(&t.id));
+                let pts = ve_engine::edit::snap_points(&cuts, &[], Time::MAX);
                 let next = if up {
                     pts.iter().rev().find(|&&t| t < self.playhead).copied()
                 } else {

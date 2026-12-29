@@ -271,7 +271,7 @@ fn browse(ui: &mut Ui, app: &mut EditorUi) {
 }
 
 /// A labelled row of controls.
-fn line<R>(ui: &mut Ui, label: &str, body: impl FnOnce(&mut Ui) -> R) -> R {
+pub(crate) fn line<R>(ui: &mut Ui, label: &str, body: impl FnOnce(&mut Ui) -> R) -> R {
     let t = ui.theme.clone();
     ui.container(Layout::row().width(Size::Grow(1.0)).height(Size::Fixed(24.0)).gap(8.0).align(Align::Start, Align::Center), Frame::none(), |ui| {
         ui.container(Layout::row().width(Size::Fixed(96.0)).height(Size::Grow(1.0)).align(Align::Start, Align::Center), Frame::none(), |ui| {

@@ -28,7 +28,7 @@ use ve_model::{AssetId, MediaRef, Snapshot};
 use ve_plugin_host::Registry;
 use ve_ports::{LongTask, Platform};
 
-use crate::export::{ExportPreset, ExportState};
+use crate::export::{ExportCaptions, ExportPreset, ExportState};
 
 pub type JobId = u64;
 
@@ -68,10 +68,13 @@ impl JobState {
 #[derive(Clone)]
 pub enum JobKind {
     /// The active sequence of `project` (as queued) to `out`.
-    Export { project: Snapshot, plugins: Arc<Registry>, preset: ExportPreset, out: MediaRef },
+    Export { project: Snapshot, plugins: Arc<Registry>, preset: ExportPreset, out: MediaRef, captions: ExportCaptions },
     /// A proxy of `asset`, `height` pixels tall.
     Proxy { project: Snapshot, plugins: Arc<Registry>, asset: AssetId, height: u32 },
 }
+
+/// Writes the files that go with an export; returns their names.
+type WriteFiles = Box<dyn FnOnce() -> Result<Vec<String>, String> + Send>;
 
 /// One job, as the Jobs panel shows it.
 #[derive(Clone, Debug)]
@@ -502,8 +505,16 @@ impl Jobs {
 
     /// Start job `id`'s export; its outcome is recorded when it ends.
     fn start(&self, id: JobId, job: JobKind, ctx: &JobContext) -> Result<(), String> {
+        // Caption files are written once there is a video for them to go with.
+        let mut files: Option<WriteFiles> = None;
         let (project, plugins, preset, out, proxy) = match job {
-            JobKind::Export { project, plugins, preset, out } => (project, plugins, preset, out, None),
+            JobKind::Export { project, plugins, preset, out, captions } => {
+                if let ExportCaptions::File(_) = captions {
+                    let (p, storage, out) = (project.clone(), ctx.platform.storage.clone(), out.clone());
+                    files = Some(Box::new(move || captions.write_files(&p, &*storage, &out)));
+                }
+                (captions.picture_of(project), plugins, preset, out, None)
+            }
             JobKind::Proxy { project, plugins, asset, height } => {
                 let (p, out, path) = crate::proxy::prepare(&project, &plugins, &ctx.platform, asset, height)?;
                 (Arc::new(p), plugins, ExportPreset::Proxy, out, Some((asset, path)))
@@ -530,14 +541,19 @@ impl Jobs {
         let done = {
             let x = x.clone();
             move || {
-                let r = x.result().unwrap_or(Err("the export ended without a result".into()));
-                let detail = match (&r, proxy) {
-                    (Ok(()), Some((asset, path))) => {
-                        attach(asset, path.clone());
-                        Some(path)
+                let mut r = x.result().unwrap_or(Err("the export ended without a result".into()));
+                let mut detail = None;
+                if let (Ok(()), Some((asset, path))) = (&r, proxy) {
+                    attach(asset, path.clone());
+                    detail = Some(path);
+                }
+                if let (Ok(()), Some(write)) = (&r, files) {
+                    match write() {
+                        Ok(names) if names.is_empty() => {}
+                        Ok(names) => detail = Some(format!("with {}", names.join(", "))),
+                        Err(e) => r = Err(format!("the video is there, but not its captions: {e}")),
                     }
-                    _ => None,
-                };
+                }
                 me.finish(id, r, detail);
             }
         };
@@ -582,7 +598,7 @@ mod tests {
     fn without_a_context_jobs_wait_and_no_thread_starts() {
         let jobs = Jobs::default();
         let p: Snapshot = Arc::new(ve_model::Project::new("t"));
-        let id = jobs.add("a.mp4".into(), String::new(), JobKind::Export { project: p, plugins: Arc::new(Registry::default()), preset: ExportPreset::H264Mp4, out: MediaRef("file:/x".into()) });
+        let id = jobs.add("a.mp4".into(), String::new(), JobKind::Export { project: p, plugins: Arc::new(Registry::default()), preset: ExportPreset::H264Mp4, out: MediaRef("file:/x".into()), captions: ExportCaptions::Burn });
         assert!(!jobs.inner.0.lock().unwrap().running, "nothing runs without the GPU");
         assert_eq!(jobs.list()[0].state, JobState::Queued);
         jobs.pause(id, true);
@@ -602,7 +618,7 @@ mod tests {
             w.fetch_add(1, Ordering::SeqCst);
         }));
         let p: Snapshot = Arc::new(ve_model::Project::new("t"));
-        let id = jobs.add("a.mp4".into(), String::new(), JobKind::Export { project: p, plugins: Arc::new(Registry::default()), preset: ExportPreset::H264Mp4, out: MediaRef("file:/x".into()) });
+        let id = jobs.add("a.mp4".into(), String::new(), JobKind::Export { project: p, plugins: Arc::new(Registry::default()), preset: ExportPreset::H264Mp4, out: MediaRef("file:/x".into()), captions: ExportCaptions::Burn });
         assert!(wakes.load(Ordering::SeqCst) >= 1, "queued: the UI is told");
         let before = wakes.load(Ordering::SeqCst);
         jobs.set_playing(true);
