@@ -194,6 +194,20 @@ pub struct View {
     pub drag: Option<timeline::Drag>,
     /// The rubber band's level when its drag began.
     pub(crate) band_orig: Option<Param>,
+    /// The drag has left where it was pressed: it is not a click.
+    pub(crate) drag_moved: bool,
+    /// The drag is scrolling the timeline: keep drawing.
+    pub(crate) edge_scroll: bool,
+    /// What was selected when a box was begun: it adds to that.
+    pub(crate) box_base: Vec<ClipId>,
+    /// A gap that was clicked: its track, and a moment in it.
+    pub selected_gap: Option<(TrackId, Time)>,
+    /// Clips cut or copied.
+    pub copied: Vec<ve_engine::edit::Copied>,
+    /// How wide the tracks are drawn, px; and the zoom and scroll before
+    /// they were made to fit.
+    pub(crate) lanes_w: f32,
+    pub(crate) unfit: Option<(f32, f32)>,
     pub snap: bool,
     pub linked: bool,
     /// Tracks targeted for edits (the highlighted V1 / A1 patches).
@@ -401,6 +415,13 @@ impl EditorUi {
                 scroll_x: 0.0,
                 scroll_y: 0.0,
                 drag: None,
+                drag_moved: false,
+                edge_scroll: false,
+                box_base: Vec::new(),
+                selected_gap: None,
+                copied: Vec::new(),
+                lanes_w: 1000.0,
+                unfit: None,
                 band_orig: None,
                 snap: true,
                 linked: true,
@@ -1243,6 +1264,7 @@ impl EditorUi {
             || self.source_catching_up
             || self.meter_db.iter().any(|d| *d > -95.0)
             || self.track_db.values().flatten().any(|d| *d > -95.0)
+            || self.view.edge_scroll
             || !self.thumb_uploads.is_empty())
         .then_some(STEADY);
         // A job (or a mask's tracking) running: a progress bar's worth of looks, four a second.
@@ -1396,11 +1418,18 @@ impl EditorUi {
                 self.shuttle(false);
             }
         }
-        if key(ui, Key::ArrowLeft) {
-            self.nudge(-1);
-        }
-        if key(ui, Key::ArrowRight) {
-            self.nudge(1);
+        // Arrows step the playhead (with Shift, five frames); with Alt they
+        // move the selected clips instead.
+        for (k, by) in [(Key::ArrowLeft, -1), (Key::ArrowRight, 1)] {
+            if key(ui, k) {
+                self.nudge(by);
+            } else if ui.consume_shortcut(Shortcut::plain(k).shift()) {
+                self.nudge(by * 5);
+            } else if ui.consume_shortcut(Shortcut::plain(k).alt()) {
+                self.nudge_clips(by);
+            } else if ui.consume_shortcut(Shortcut::plain(k).alt().shift()) {
+                self.nudge_clips(by * 5);
+            }
         }
         editing::shortcuts(self, ui);
         // Three-point editing from the Source monitor: , inserts, . overwrites.
@@ -1463,6 +1492,10 @@ impl EditorUi {
                 return;
             }
         }
+        if (delete || shift_delete) && self.view.selection.is_empty() && self.view.selected_gap.is_some() {
+            self.close_gap();
+            return;
+        }
         if (shift_delete || delete) && !self.view.selection.is_empty() {
             let sel = std::mem::take(&mut self.view.selection);
             let r = if shift_delete {
@@ -1491,10 +1524,10 @@ impl EditorUi {
             self.view.snap = !self.view.snap;
         }
         if key(ui, Key::Equal) {
-            self.view.pps = (self.view.pps * 1.25).min(1200.0);
+            self.zoom_timeline(1.25);
         }
         if key(ui, Key::Minus) {
-            self.view.pps = (self.view.pps / 1.25).max(4.0);
+            self.zoom_timeline(1.0 / 1.25);
         }
     }
 

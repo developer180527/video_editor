@@ -1,19 +1,19 @@
 use super::*;
 use ve_time::TimeRange;
 
-fn s(x: i64) -> Time {
+pub(super) fn s(x: i64) -> Time {
     Time::from_seconds(x)
 }
 
-struct F {
-    p: Project,
-    seq: SequenceId,
-    v1: TrackId,
-    a1: TrackId,
+pub(super) struct F {
+    pub p: Project,
+    pub seq: SequenceId,
+    pub v1: TrackId,
+    pub a1: TrackId,
     asset: AssetId,
 }
 
-fn fixture() -> F {
+pub(super) fn fixture() -> F {
     let mut p = Project::new("t");
     let asset = Asset {
         id: AssetId::new(),
@@ -37,11 +37,11 @@ fn fixture() -> F {
     F { p, ..f }
 }
 
-fn clip(f: &F, start: i64, src: i64, len: i64) -> Arc<Clip> {
+pub(super) fn clip(f: &F, start: i64, src: i64, len: i64) -> Arc<Clip> {
     linked_clip(f, start, src, len, None)
 }
 
-fn linked_clip(f: &F, start: i64, src: i64, len: i64, link: Option<LinkId>) -> Arc<Clip> {
+pub(super) fn linked_clip(f: &F, start: i64, src: i64, len: i64, link: Option<LinkId>) -> Arc<Clip> {
     Arc::new(Clip {
         id: ClipId::new(),
         name: "c".into(),

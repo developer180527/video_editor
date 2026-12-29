@@ -74,6 +74,11 @@ impl EditorUi {
         if let Some(c) = self.view.selection.first().and_then(|id| self.snap().find_clip(*id)).map(|(_, _, c)| c.clone()) {
             return Some(c);
         }
+        self.clip_under_playhead()
+    }
+
+    /// The clip under the playhead on a targeted video track, else audio.
+    pub(crate) fn clip_under_playhead(&self) -> Option<Arc<Clip>> {
         self.targeted_clip_at(TrackKind::Video, self.playhead).or_else(|| self.targeted_clip_at(TrackKind::Audio, self.playhead))
     }
 

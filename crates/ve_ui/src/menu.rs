@@ -27,6 +27,21 @@ pub enum Action {
     ExportCaptions,
     Undo,
     Redo,
+    Cut,
+    Copy,
+    /// At the playhead, over what is there.
+    Paste,
+    /// The copied clip's effects onto the selected ones.
+    PasteAttributes,
+    SelectAll,
+    DeselectAll,
+    CloseGap,
+    /// Trim the clip under the playhead to it, and close up.
+    TrimStart,
+    TrimEnd,
+    ZoomIn,
+    ZoomOut,
+    ZoomFit,
     Speed,
     FrameHold,
     Nest,
@@ -165,7 +180,15 @@ impl EditorUi {
         let undo = self.st.undo_label.clone().map_or("Undo".into(), |l| format!("Undo {l}"));
         let redo = self.st.redo_label.clone().map_or("Redo".into(), |l| format!("Redo {l}"));
         b.item(undo, Action::Undo, primary(Key::Z), self.st.undo_label.is_some())
-            .item(redo, Action::Redo, Some(Chord::primary(Key::Z).shift()), self.st.redo_label.is_some());
+            .item(redo, Action::Redo, Some(Chord::primary(Key::Z).shift()), self.st.redo_label.is_some())
+            .sep()
+            .on("Cut", Action::Cut, primary(Key::X))
+            .on("Copy", Action::Copy, primary(Key::C))
+            .on("Paste", Action::Paste, primary(Key::V))
+            .item("Paste Attributes", Action::PasteAttributes, Some(Chord::primary(Key::V).alt()), sel && !self.view.copied.is_empty())
+            .sep()
+            .on("Select All", Action::SelectAll, primary(Key::A))
+            .on("Deselect All", Action::DeselectAll, Some(Chord::primary(Key::A).shift()));
         out.push(b.menu("Edit"));
 
         let has_source = self.engine.source().is_some();
@@ -186,6 +209,13 @@ impl EditorUi {
             .on("Extract", Action::Extract, key(Key::Quote))
             .sep()
             .on("Add Edit", Action::AddEdit, primary(Key::K))
+            .on("Trim Start to Playhead", Action::TrimStart, key(Key::Q))
+            .on("Trim End to Playhead", Action::TrimEnd, key(Key::W))
+            .on("Close Gap", Action::CloseGap, None)
+            .sep()
+            .on("Zoom In", Action::ZoomIn, key(Key::Equal))
+            .on("Zoom Out", Action::ZoomOut, key(Key::Minus))
+            .on("Zoom to Sequence", Action::ZoomFit, key(Key::Backslash))
             .sep()
             .on("Apply Video Transition", Action::VideoTransition, primary(Key::D))
             .on("Apply Audio Transition", Action::AudioTransition, Some(Chord::primary(Key::D).shift()))
@@ -271,6 +301,18 @@ impl EditorUi {
                 self.caption_text = None;
                 self.engine.redo()
             }
+            Action::Cut => self.cut_clips(),
+            Action::Copy => self.copy_clips(),
+            Action::Paste => self.paste_clips(),
+            Action::PasteAttributes => self.paste_attributes(),
+            Action::SelectAll => self.select_all(),
+            Action::DeselectAll => self.view.selection.clear(),
+            Action::CloseGap => self.close_gap(),
+            Action::TrimStart => self.trim_to_playhead(ve_engine::Edge::Start),
+            Action::TrimEnd => self.trim_to_playhead(ve_engine::Edge::End),
+            Action::ZoomIn => self.zoom_timeline(1.25),
+            Action::ZoomOut => self.zoom_timeline(1.0 / 1.25),
+            Action::ZoomFit => self.zoom_to_fit(),
             Action::Speed => self.open_speed_dialog(),
             Action::FrameHold => self.frame_hold(),
             Action::Nest => self.open_nest_dialog(),

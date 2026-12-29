@@ -270,6 +270,13 @@ drawn, for the whole path rather than the clip, so cuts and trims show no
 jump. The correction is folded into the layer's Motion: no pass of its own,
 one resampling, and masks and tracking stay in the picture's own pixels.
 
+### D25. What is put down on the timeline replaces what is there
+Moving, duplicating and pasting are overwrite edits (`ve_command::edit::
+arrange`), whether of one clip or many, so a drop is never refused for want of
+room; what it covers is cut away in the same undo step, and the preview shows
+it. An edit that has a limit (a trim, a roll, a slip) goes as far as it can:
+`as_far_as` finds that by trying, so the rules stay in the commands alone.
+
 ## Phases
 
 | Phase | Done when (on desktop **and** iPad) |

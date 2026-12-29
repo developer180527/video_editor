@@ -14,6 +14,9 @@ use ve_time::Time;
 
 use crate::{shift_keyframes, Command, CommandError, Edge};
 
+mod arrange;
+pub use arrange::*;
+
 /// Builds a batch by applying each step to a scratch project. Steps are not
 /// checked against the document rules one by one (that made long ripples
 /// quadratic); the finished batch is, when it is applied.
@@ -65,6 +68,13 @@ pub fn linked(p: &Project, clip: ClipId) -> Vec<ClipId> {
         None => vec![clip],
         Some(l) => seq.tracks.iter().flat_map(|t| t.clips.iter()).filter(|c| c.link == Some(l)).map(|c| c.id).collect(),
     }
+}
+
+/// [`linked`], `clip` itself first.
+pub fn linked_first(p: &Project, clip: ClipId) -> Vec<ClipId> {
+    let mut v = linked(p, clip);
+    v.sort_by_key(|c| *c != clip);
+    v
 }
 
 fn with_linked(p: &Project, clips: &[ClipId], follow_links: bool) -> Vec<ClipId> {
@@ -508,11 +518,15 @@ pub fn lift(p: &Project, clips: &[ClipId], follow_links: bool) -> Result<Command
 /// Split at `range`'s ends and remove whatever lies inside it, on each of
 /// `tracks`. Linked halves split together stay linked to each other.
 fn clear_range(b: &mut Builder, seq: SequenceId, tracks: &[TrackId], range: ve_time::TimeRange) -> Result<(), CommandError> {
-    let mut links = HashMap::new();
+    clear_with(b, seq, tracks, range, &mut HashMap::new())
+}
+
+/// [`clear_range`], one of several: `links` as for [`split`].
+fn clear_with(b: &mut Builder, seq: SequenceId, tracks: &[TrackId], range: ve_time::TimeRange, links: &mut HashMap<LinkId, LinkId>) -> Result<(), CommandError> {
     for &t in tracks {
         for cut in [range.start, range.end()] {
             if let Some(c) = track(b.project(), seq, t)?.clip_at(cut).cloned() {
-                split(b, c.id, cut, &mut links)?;
+                split(b, c.id, cut, links)?;
             }
         }
         let inside: Vec<ClipId> = track(b.project(), seq, t)?

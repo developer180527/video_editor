@@ -39,6 +39,13 @@ const SNAP_PX: f32 = 8.0;
 const BAND_MIN_H: f32 = 40.0;
 /// Where an audio header's second line (the record button) starts.
 const HEADER_LINE2: f32 = 28.0;
+/// How low and tall a track can be made.
+const TRACK_H: (f32, f32) = (26.0, 320.0);
+/// How far out and in the timeline zooms, px per second: a day across a
+/// window; a frame as wide as a thumb.
+pub(crate) const ZOOM: (f32, f32) = (0.02, 1200.0);
+/// A drag this near an end of the view scrolls it.
+const SCROLL_PX: f32 = 28.0;
 
 const TOOLS: [(Icon, Tool, &str); 10] = [
     (Icon::Select, Tool::Select, "Selection (V)"),
@@ -62,6 +69,11 @@ pub enum Drag {
     /// `anchor` is the time under the pointer at the press; deltas are taken
     /// from it, so the edit is recomputed from scratch every frame.
     Move { clip: ClipId, anchor: Time, track: TrackId },
+    /// A box around clips to select, from here: seconds, and height in the
+    /// tracks (so it stays put when they scroll).
+    Box { x: f32, y: f32 },
+    /// A track's lower edge, for its height: what it was, pressed at `y`.
+    Height { track: TrackId, was: f32, y: f32 },
     Trim { clip: ClipId, edge: Edge, ripple: bool, anchor: Time },
     Roll { left: ClipId, right: ClipId, anchor: Time },
     Slip { clip: ClipId, anchor: Time },
@@ -182,14 +194,45 @@ fn toolbar(ui: &mut Ui, app: &mut EditorUi) {
         let out = icon_button(ui, "zoom-out", Icon::Zoom, 20.0, false);
         ui.tooltip(&out, "Zoom Out (-)");
         if out.clicked {
-            app.view.pps = (app.view.pps / 1.25).max(4.0);
+            app.zoom_timeline(1.0 / 1.25);
         }
         let zin = icon_button(ui, "zoom-in", Icon::Zoom, 20.0, false);
         ui.tooltip(&zin, "Zoom In (=)");
         if zin.clicked {
-            app.view.pps = (app.view.pps * 1.25).min(1200.0);
+            app.zoom_timeline(1.25);
+        }
+        let fit = icon_button(ui, "zoom-fit", Icon::Expand, 20.0, false);
+        ui.tooltip(&fit, "Zoom to Sequence (\\)");
+        if fit.clicked {
+            app.zoom_to_fit();
         }
     });
+}
+
+impl EditorUi {
+    /// Zoom the timeline about the playhead, or about the middle of the view
+    /// when the playhead is out of it.
+    pub(crate) fn zoom_timeline(&mut self, by: f32) {
+        let v = &mut self.view;
+        let head = self.playhead.as_seconds_f64() as f32 * v.pps - v.scroll_x;
+        let at = if (0.0..=v.lanes_w).contains(&head) { head } else { v.lanes_w / 2.0 };
+        let t = (v.scroll_x + at) / v.pps;
+        v.pps = (v.pps * by).clamp(ZOOM.0, ZOOM.1);
+        v.scroll_x = (t * v.pps - at).max(0.0);
+        v.unfit = None;
+    }
+
+    /// Show the whole sequence; again, go back to how it was.
+    pub(crate) fn zoom_to_fit(&mut self) {
+        if let Some((pps, x)) = self.view.unfit.take() {
+            (self.view.pps, self.view.scroll_x) = (pps, x);
+            return;
+        }
+        let Some(end) = self.active_seq().map(|s| s.extent().as_seconds_f64() as f32).filter(|e| *e > 0.0) else { return };
+        self.view.unfit = Some((self.view.pps, self.view.scroll_x));
+        self.view.pps = ((self.view.lanes_w - 24.0).max(50.0) / end).clamp(ZOOM.0, ZOOM.1);
+        self.view.scroll_x = 0.0;
+    }
 }
 
 /// Which sequence the timeline shows, when there is more than one.
@@ -236,6 +279,8 @@ pub enum Hit {
     HBar,
     VBar,
     Header(TrackId, f32),
+    /// The line under a track's header, to drag for its height.
+    HeaderEdge(TrackId),
     /// A sequence marker on the ruler.
     Marker(MarkerId),
     /// A transition: the clip that owns it, and which edge.
@@ -303,6 +348,10 @@ fn hit(g: &Geo, rows: &[Row], seq: &Sequence, pos: Vec2, reach: f32) -> Hit {
     }
     let Some(row) = g.row_at(rows, pos.y) else { return Hit::Nothing };
     if pos.x < g.track_x {
+        let below = g.tracks_y + row.top + row.height - g.scroll_y - pos.y;
+        if below <= 4.0 * reach {
+            return Hit::HeaderEdge(row.id);
+        }
         return Hit::Header(row.id, pos.x - r.x);
     }
     let Some((_, track)) = seq.track(row.id) else { return Hit::Nothing };
@@ -476,91 +525,155 @@ fn transition_spans(track: &Track) -> Vec<(ClipId, Edge, Time, Time)> {
 }
 
 /// Nearest snap point to any of `edges` within the snap distance: the
-/// correction to add.
-fn snap(points: &[Time], edges: &[Time], g: &Geo) -> Time {
-    let tol = Time::from_seconds_f64((SNAP_PX / g.pps) as f64);
-    let mut best: Option<Time> = None;
+/// correction to add, and the point.
+fn snap(points: &[Time], edges: &[Time], g: &Geo) -> Option<(Time, Time)> {
+    let tol = SNAP_PX / g.pps;
+    let mut best: Option<(Time, Time)> = None;
     for &e in edges {
         for &p in points {
             let d = p - e;
-            if Time(d.ticks().abs()) <= tol && best.is_none_or(|b| Time(d.ticks().abs()) < Time(b.ticks().abs())) {
-                best = Some(d);
+            if d.as_seconds_f64().abs() as f32 <= tol && best.is_none_or(|b| d.ticks().abs() < b.0.ticks().abs()) {
+                best = Some((d, p));
             }
         }
     }
-    best.unwrap_or(Time::ZERO)
+    best
 }
 
-/// The edit a drag stands for right now.
-fn pending(app: &EditorUi, snap_proj: &Project, seq: &Sequence, g: &Geo, drag: Drag, pointer: Vec2) -> Option<Result<Command, CommandError>> {
+/// What a drag stands for right now.
+struct Pending {
+    edit: Result<Command, CommandError>,
+    /// What is selected once it is done, when that changes.
+    select: Option<Vec<ClipId>>,
+    /// What it says beside the pointer.
+    says: String,
+    /// Where it has snapped to.
+    snapped: Option<Time>,
+}
+
+/// "+00:01:05" or "-12": as much as there is to say.
+fn signed(t: Time, rate: ve_time::Rate) -> String {
+    let tc = Timecode::from_time(Time(t.ticks().abs()), rate, rate.is_drop_frame_rate()).to_string();
+    let short = tc.trim_start_matches("00:").trim_start_matches("00;");
+    format!("{}{short}", if t < Time::ZERO { "-" } else { "+" })
+}
+
+/// The clips a move takes: the selection, when the one dragged is in it.
+fn moving(app: &EditorUi, p: &Project, clip: ClipId) -> Vec<ClipId> {
+    let sel = &app.view.selection;
+    let mut all = if sel.contains(&clip) { sel.clone() } else { vec![clip] };
+    if app.view.linked {
+        for c in all.clone() {
+            all.extend(edit::linked(p, c));
+        }
+    }
+    // Only what is there: the clip dragged first.
+    let mut seen = std::collections::HashSet::from([clip]);
+    all.retain(|c| p.find_clip(*c).is_some() && seen.insert(*c));
+    all.insert(0, clip);
+    all
+}
+
+/// The edit a drag stands for right now. `copy`: a move leaves the clips
+/// where they are, and puts down copies.
+fn pending(app: &EditorUi, snap_proj: &Project, seq: &Sequence, g: &Geo, drag: Drag, pointer: Vec2, copy: bool) -> Option<Pending> {
     let rate = seq.format.rate;
     let now = g.time_at(pointer.x);
     let linked = app.view.linked;
-    let points = |except: &[ClipId]| if app.view.snap { edit::snap_points(seq, except, app.playhead) } else { vec![] };
+    let points = |except: &[ClipId]| {
+        if !app.view.snap {
+            return vec![];
+        }
+        let mut v = edit::snap_points(seq, except, app.playhead);
+        v.extend(seq.marks.markers.iter().map(|m| m.time));
+        v.extend(seq.marks.in_point.into_iter().chain(seq.marks.out_point));
+        v
+    };
     let delta_from = |anchor: Time| (now - anchor).round_to_frame(rate);
-    Some(match drag {
+    let tc = |t: Time| Timecode::from_time(t, rate, rate.is_drop_frame_rate()).to_string();
+    // A trim that cannot go all the way goes as far as it can.
+    let far = |delta: Time, snapped: Option<(Time, Time)>, says: &dyn Fn(Time) -> String, make: &dyn Fn(Time) -> Result<Command, CommandError>| {
+        let want = delta + snapped.map_or(Time::ZERO, |s| s.0);
+        if want == Time::ZERO {
+            return None;
+        }
+        Some(match edit::as_far_as(want, rate, make) {
+            Ok((c, by)) => Pending { edit: Ok(c), select: None, says: says(by), snapped: snapped.filter(|_| by == want).map(|s| s.1) },
+            Err(e) => Pending { says: e.to_string(), edit: Err(e), select: None, snapped: None },
+        })
+    };
+    match drag {
         Drag::Move { clip, anchor, track } => {
             let (_, _, c) = snap_proj.find_clip(clip)?;
-            let group = if linked { edit::linked(snap_proj, clip) } else { vec![clip] };
-            let mut start = (c.timeline_start + delta_from(anchor)).max(Time::ZERO);
-            let end = start + c.source_range.duration;
-            start += snap(&points(&group), &[start, end], g);
-            let start = start.max(Time::ZERO);
-            // Onto a track of the same kind under the pointer.
+            let group = moving(app, snap_proj, clip);
+            let spans: Vec<ve_time::TimeRange> = group.iter().filter_map(|id| snap_proj.find_clip(*id)).map(|(_, _, c)| c.timeline_range()).collect();
+            let first = spans.iter().map(|r| r.start).min()?;
+            let mut by = delta_from(anchor).max(Time::ZERO - first);
+            let edges: Vec<Time> = spans.iter().flat_map(|r| [r.start + by, r.end() + by]).collect();
+            // (Copied, it can snap to itself.)
+            let hold = snap(&points(if copy { &[] } else { &group }), &edges, g).filter(|s| first + by + s.0 >= Time::ZERO);
+            by += hold.map_or(Time::ZERO, |s| s.0);
+            // Up or down to a track of the same kind under the pointer.
             let rows = rows(app, seq);
-            let kind = seq.track(track).map(|(_, t)| t.kind);
-            let to = g.row_at(&rows, pointer.y).filter(|r| Some(r.kind) == kind).map_or(track, |r| r.id);
-            if start == c.timeline_start && to == track {
+            let kind = seq.track(track)?.1.kind;
+            let lane = |id: TrackId| seq.tracks.iter().filter(|t| t.kind == kind).position(|t| t.id == id);
+            let to = g.row_at(&rows, pointer.y).filter(|r| r.kind == kind).map_or(track, |r| r.id);
+            let up = lane(to)? as isize - lane(track)? as isize;
+            if by == Time::ZERO && up == 0 {
                 return None;
             }
-            edit::move_clip(snap_proj, clip, to, start, linked)
+            let says = format!("{}   {}", signed(by, rate), tc(c.timeline_start + by));
+            Some(match edit::move_clips(snap_proj, &group, by, kind, up, copy) {
+                Ok((cmd, ids)) => Pending { edit: Ok(cmd), select: copy.then_some(ids), says, snapped: hold.map(|s| s.1) },
+                Err(e) => Pending { says: e.to_string(), edit: Err(e), select: None, snapped: None },
+            })
         }
         Drag::Trim { clip, edge, ripple, anchor } => {
             let (_, _, c) = snap_proj.find_clip(clip)?;
-            let mut delta = delta_from(anchor);
+            let delta = delta_from(anchor);
             let at = match edge {
                 Edge::Start => c.timeline_start + delta,
                 Edge::End => c.timeline_range().end() + delta,
             };
-            if !ripple {
-                delta += snap(&points(&edit::linked(snap_proj, clip)), &[at], g);
-            }
-            if delta == Time::ZERO {
-                return None;
-            }
-            if ripple {
-                edit::ripple_trim(snap_proj, clip, edge, delta, linked)
-            } else {
+            let group = if linked { edit::linked(snap_proj, clip) } else { vec![clip] };
+            let hold = if ripple { None } else { snap(&points(&group), &[at], g) };
+            let long = c.source_range.duration;
+            let says = |by: Time| format!("{}   {} long", signed(by, rate), tc(if edge == Edge::Start { long - by } else { long + by }));
+            far(delta, hold, &says, &|by| {
+                if ripple {
+                    return edit::ripple_trim(snap_proj, clip, edge, by, linked).and_then(|c| c.apply(snap_proj).map(|_| c));
+                }
                 let mut b = edit::Builder::new(snap_proj);
-                let group = if linked { edit::linked(snap_proj, clip) } else { vec![clip] };
-                for id in group {
-                    if let Err(e) = b.push(Command::TrimClip { clip: id, edge, delta }) {
-                        return Some(Err(e));
-                    }
+                for id in &group {
+                    b.push(Command::TrimClip { clip: *id, edge, delta: by })?;
                 }
                 b.finish("Trim")
-            }
+            })
         }
         Drag::Roll { left, right, anchor } => {
             let (_, _, l) = snap_proj.find_clip(left)?;
-            let mut delta = delta_from(anchor);
-            let cut = l.timeline_range().end() + delta;
-            delta += snap(&points(&[left, right]), &[cut], g);
-            if delta == Time::ZERO {
-                return None;
-            }
-            edit::roll(snap_proj, left, right, delta)
-        }
-        Drag::Slip { clip, anchor } => {
             let delta = delta_from(anchor);
-            if delta == Time::ZERO {
-                return None;
-            }
-            // Dragging right moves the picture right: earlier source frames.
-            edit::slip(snap_proj, clip, -delta, linked)
+            let cut = l.timeline_range().end();
+            let hold = snap(&points(&[left, right]), &[cut + delta], g);
+            far(delta, hold, &|by| format!("{}   {}", signed(by, rate), tc(cut + by)), &|by| edit::roll(snap_proj, left, right, by))
         }
-        _ => return None,
-    })
+        // Dragging right moves the picture right: earlier source frames.
+        Drag::Slip { clip, anchor } => far(delta_from(anchor), None, &|by| signed(by, rate), &|by| edit::slip(snap_proj, clip, Time::ZERO - by, linked)),
+        _ => None,
+    }
+}
+
+/// The clips a box from `from` (seconds, height in the tracks) to `to`
+/// touches.
+fn boxed(seq: &Sequence, rows: &[Row], from: [f32; 2], to: [f32; 2]) -> Vec<ClipId> {
+    let order = |a: f32, b: f32| (a.min(b), a.max(b));
+    let ((t0, t1), (y0, y1)) = (order(from[0], to[0]), order(from[1], to[1]));
+    let mut out = Vec::new();
+    for row in rows.iter().filter(|r| r.top <= y1 && r.top + r.height >= y0) {
+        let Some((_, t)) = seq.track(row.id) else { continue };
+        out.extend(t.clips.iter().filter(|c| c.timeline_start.as_seconds_f64() as f32 <= t1 && c.timeline_range().end().as_seconds_f64() as f32 >= t0).map(|c| c.id));
+    }
+    out
 }
 
 fn surface(ui: &mut Ui, app: &mut EditorUi) {
@@ -590,6 +703,7 @@ fn surface(ui: &mut Ui, app: &mut EditorUi) {
         scroll_y: app.view.scroll_y,
     };
     let content_w = end * g.pps;
+    app.view.lanes_w = g.view_w;
     let max_x = (content_w - g.view_w).max(0.0);
     let max_y = (content_h - g.view_h).max(0.0);
 
@@ -598,8 +712,11 @@ fn surface(ui: &mut Ui, app: &mut EditorUi) {
         let s = ui.input().scroll;
         let m = ui.input().modifiers;
         if m.ctrl || m.logo {
+            if s.y != 0.0 {
+                app.view.unfit = None;
+            }
             let anchor = (r.mouse_pos.x - g.track_x + app.view.scroll_x) / app.view.pps;
-            app.view.pps = (app.view.pps * (1.0 + s.y * 0.0015).clamp(0.5, 2.0)).clamp(4.0, 1200.0);
+            app.view.pps = (app.view.pps * (1.0 + s.y * 0.0015).clamp(0.5, 2.0)).clamp(ZOOM.0, ZOOM.1);
             app.view.scroll_x = (anchor * app.view.pps - (r.mouse_pos.x - g.track_x)).clamp(0.0, (end * app.view.pps - g.view_w).max(0.0));
         } else if m.shift {
             app.view.scroll_x = (app.view.scroll_x - s.y - s.x).clamp(0.0, max_x);
@@ -619,6 +736,8 @@ fn surface(ui: &mut Ui, app: &mut EditorUi) {
 
     // --- press: what the drag will be ---------------------------------------
     if r.pressed {
+        app.view.drag_moved = false;
+        app.view.selected_gap = None;
         // A press anywhere else in the tracks lets go of a picked transition
         // or marker, so Delete then means the clips.
         if matches!(under, Hit::Clip { .. } | Hit::Cut { .. } | Hit::Empty(_) | Hit::Ruler) {
@@ -638,6 +757,7 @@ fn surface(ui: &mut Ui, app: &mut EditorUi) {
                 header_click(app, &seq, track, x, y);
                 None
             }
+            Hit::HeaderEdge(track) => rows.iter().find(|r| r.id == track).map(|row| Drag::Height { track, was: row.height, y: r.mouse_pos.y }),
             Hit::Marker(id) => {
                 app.engine.stop();
                 app.view.selected_marker = Some(id);
@@ -663,6 +783,10 @@ fn surface(ui: &mut Ui, app: &mut EditorUi) {
             hit => press_tool(app, &snap_proj, &seq, &g, hit, r.mouse_pos, shift, alt),
         };
     }
+    // A click that shakes a little is not a drag.
+    if matches!(app.view.drag, Some(Drag::Move { .. } | Drag::Trim { .. } | Drag::Roll { .. } | Drag::Slip { .. } | Drag::Box { .. })) && crate::drag_from(&mut app.drag_start, &r, [0.0, 0.0]).is_some() {
+        app.view.drag_moved = true;
+    }
 
     // --- right-click (or touch and hold): a menu for what is under it -------
     if r.secondary_pressed {
@@ -678,6 +802,10 @@ fn surface(ui: &mut Ui, app: &mut EditorUi) {
                 app.view.selection.clear();
             }
             Hit::Marker(id) => app.view.selected_marker = Some(id),
+            Hit::Empty(track) if seq.track(track).and_then(|(_, t)| edit::gap_at(t, g.time_at(r.mouse_pos.x))).is_some() => {
+                app.view.selection.clear();
+                app.view.selected_gap = Some((track, g.time_at(r.mouse_pos.x)));
+            }
             // "Add Caption Here" and "Export Captions" mean this track.
             Hit::Header(track, _) | Hit::Empty(track) if seq.track(track).is_some_and(|(_, t)| t.kind == TrackKind::Caption) => {
                 app.view.selection.clear();
@@ -750,7 +878,7 @@ fn surface(ui: &mut Ui, app: &mut EditorUi) {
             None => app.view.timeline_menu = None,
         }
     } else if let Some((target, at)) = app.view.timeline_menu {
-        let info = MenuInfo::of(&snap_proj, &seq, target, &app.view.selection, app.engine.source().is_some());
+        let info = MenuInfo::of(&snap_proj, &seq, target, &app.view.selection, app.engine.source().is_some(), !app.view.copied.is_empty(), app.view.selected_gap.is_some());
         match ui.context_menu(&r, |ui| menu_items(ui, &info, target, at)) {
             Some(Some(choice)) => {
                 app.view.timeline_menu = None;
@@ -781,7 +909,21 @@ fn surface(ui: &mut Ui, app: &mut EditorUi) {
 
     // --- drag ----------------------------------------------------------------
     let mut preview: Option<(Project, bool)> = None; // (project to draw, valid)
+    let mut says: Option<(String, Option<Time>)> = None;
+    app.view.edge_scroll = false;
     if let Some(drag) = app.view.drag {
+        // At an end of the view the timeline comes along.
+        let carried = matches!(drag, Drag::Playhead) || (app.view.drag_moved && matches!(drag, Drag::Move { .. } | Drag::Trim { .. } | Drag::Roll { .. } | Drag::Box { .. }));
+        if r.active && carried {
+            let x = r.mouse_pos.x - g.track_x;
+            let over = if x < SCROLL_PX { x - SCROLL_PX } else { (x - (g.view_w - SCROLL_PX)).max(0.0) };
+            let to = (app.view.scroll_x + over.clamp(-120.0, 120.0) * 12.0 * ui.input().dt.min(0.05)).clamp(0.0, max_x.max(app.view.scroll_x));
+            if over != 0.0 && to != app.view.scroll_x {
+                app.view.scroll_x = to;
+                g.scroll_x = to;
+                app.view.edge_scroll = true;
+            }
+        }
         if r.active {
             match drag {
                 Drag::Playhead => app.seek(g.time_at(r.mouse_pos.x).round_to_frame(seq.format.rate)),
@@ -799,6 +941,20 @@ fn surface(ui: &mut Ui, app: &mut EditorUi) {
                     app.view.scroll_x = (app.view.scroll_x - r.drag_delta.x).clamp(0.0, max_x);
                     app.view.scroll_y = (app.view.scroll_y - r.drag_delta.y).clamp(0.0, max_y);
                 }
+                Drag::Height { track, was, y } => {
+                    app.view.track_heights.insert(track, (was + r.mouse_pos.y - y).clamp(TRACK_H.0, TRACK_H.1));
+                }
+                Drag::Box { x, y } if app.view.drag_moved => {
+                    let to = [(r.mouse_pos.x - g.track_x + g.scroll_x) / g.pps, r.mouse_pos.y - g.tracks_y + g.scroll_y];
+                    let mut sel = app.view.box_base.clone();
+                    for c in boxed(&seq, &rows, [x, y], to) {
+                        let group = if app.view.linked && !alt { edit::linked(&snap_proj, c) } else { vec![c] };
+                        sel.extend(group.into_iter().filter(|c| !app.view.box_base.contains(c)));
+                    }
+                    let mut seen = std::collections::HashSet::new();
+                    sel.retain(|c| seen.insert(*c));
+                    app.view.selection = sel;
+                }
                 // Past the dead zone only: a click is not a drag.
                 Drag::Band { .. } | Drag::BandKey { .. } if crate::drag_from(&mut app.drag_start, &r, [0.0, 0.0]).is_some() => {
                     band_drag(app, &snap_proj, &seq, &rows, &g, drag, r.mouse_pos);
@@ -806,18 +962,35 @@ fn surface(ui: &mut Ui, app: &mut EditorUi) {
                 _ => {}
             }
         }
-        match pending(app, &snap_proj, &seq, &g, drag, r.mouse_pos) {
-            Some(Ok(cmd)) => match cmd.apply(&snap_proj) {
-                Ok(a) => {
+        let doing = if app.view.drag_moved { pending(app, &snap_proj, &seq, &g, drag, r.mouse_pos, alt) } else { None };
+        if let Some(p) = doing {
+            let applied = p.edit.and_then(|cmd| cmd.apply(&snap_proj).map(|a| (cmd, a.project)));
+            preview = Some(match applied {
+                Ok((cmd, project)) => {
                     if r.released {
+                        if let Some(ids) = p.select {
+                            app.view.selection = ids;
+                        }
                         app.run(cmd);
                     }
-                    preview = Some((a.project, true));
+                    (project, true)
                 }
-                Err(_) => preview = Some(((*snap_proj).clone(), false)),
-            },
-            Some(Err(_)) => preview = Some(((*snap_proj).clone(), false)),
-            None => {}
+                Err(_) => ((*snap_proj).clone(), false),
+            });
+            says = Some((p.says, p.snapped));
+        }
+        // Let go of where it was pressed: a click. One of several selected
+        // clips is then the one meant; on nothing, the gap there.
+        if r.released && !app.view.drag_moved {
+            match drag {
+                Drag::Move { clip, .. } if !shift => app.view.selection = if app.view.linked { edit::linked_first(&snap_proj, clip) } else { vec![clip] },
+                Drag::Box { x, y } => {
+                    let at = Time::from_seconds_f64(x.max(0.0) as f64);
+                    let track = rows.iter().find(|r| y >= r.top && y < r.top + r.height + 1.0).map(|r| r.id);
+                    app.view.selected_gap = track.filter(|t| seq.track(*t).is_some_and(|(_, t)| edit::gap_at(t, at).is_some())).map(|t| (t, at));
+                }
+                _ => {}
+            }
         }
         if r.released || !r.active {
             app.view.drag = None;
@@ -828,6 +1001,7 @@ fn surface(ui: &mut Ui, app: &mut EditorUi) {
     if r.hovered || r.active {
         ui.cursor = match (app.view.tool, under) {
             (_, Hit::Ruler) => Cursor::ResizeHorizontal,
+            (_, Hit::HeaderEdge(_)) => Cursor::ResizeVertical,
             (Tool::Hand, _) => Cursor::Grab,
             (Tool::Pen, Hit::Band { .. }) => Cursor::Crosshair,
             (_, Hit::Band { .. }) => Cursor::ResizeVertical,
@@ -928,7 +1102,18 @@ fn surface(ui: &mut Ui, app: &mut EditorUi) {
         None => (&*snap_proj, true),
     };
     let draw_seq = draw_proj.sequence(seq.id).cloned().unwrap_or_else(|| Arc::new((*seq).clone()));
-    let shot = Shot::new(ui, app, &draw_seq, draw_proj, &rows, &g, content_w, content_h, valid, drop_line);
+    let mut shot = Shot::new(ui, app, &draw_seq, draw_proj, &rows, &g, content_w, content_h, valid, drop_line);
+    if let Some((text, snapped)) = says {
+        let size = ui.theme.metrics.font_size;
+        let w = ui.fonts.measure(ui.font, size, &text).x + 14.0;
+        shot.says = Some((ui.frame_text(&text), w, r.mouse_pos));
+        shot.snapped = snapped.map(|t| t.as_seconds_f64() as f32);
+    }
+    if let (Some(Drag::Box { x, y }), true) = (app.view.drag, app.view.drag_moved) {
+        let from = Vec2::new(g.track_x + x * g.pps - g.scroll_x, g.tracks_y + y - g.scroll_y);
+        let to = r.mouse_pos;
+        shot.boxed = Some(Rect::new(from.x.min(to.x), from.y.min(to.y), (to.x - from.x).abs(), (to.y - from.y).abs()));
+    }
     ui.add_leaf(id, Layout::leaf(Size::Grow(1.0), Size::Grow(1.0)), Vec2::ZERO, true, move |p, rect| shot.paint(p, rect));
 }
 
@@ -974,11 +1159,13 @@ fn press_tool(app: &mut EditorUi, proj: &Project, seq: &Sequence, g: &Geo, hit: 
             None
         }
         (Tool::Rolling | Tool::Select | Tool::Ripple, Hit::Cut { left, right }) => {
-            app.view.selection = vec![left];
+            // The clip on the pointer's side of the cut is the one trimmed.
+            let cut = proj.find_clip(right).map_or(Time::ZERO, |(_, _, c)| c.timeline_start);
+            let (clip, edge) = if anchor < cut { (left, Edge::End) } else { (right, Edge::Start) };
+            app.view.selection = if app.view.linked { edit::linked_first(proj, clip) } else { vec![clip] };
             match app.view.tool {
                 Tool::Rolling => Some(Drag::Roll { left, right, anchor }),
-                Tool::Ripple => Some(Drag::Trim { clip: left, edge: Edge::End, ripple: true, anchor }),
-                _ => Some(Drag::Trim { clip: left, edge: Edge::End, ripple: false, anchor }),
+                tool => Some(Drag::Trim { clip, edge, ripple: tool == Tool::Ripple, anchor }),
             }
         }
         (Tool::Select | Tool::Ripple | Tool::Rolling, Hit::Clip { clip, edge: Some(edge), .. }) => {
@@ -993,11 +1180,12 @@ fn press_tool(app: &mut EditorUi, proj: &Project, seq: &Sequence, g: &Geo, hit: 
             select(app, clip);
             Some(Drag::Move { clip, anchor, track })
         }
-        (_, Hit::Empty(_)) => {
+        (_, Hit::Empty(_) | Hit::Nothing) if pos.x >= g.track_x && pos.y >= g.tracks_y => {
             if !shift {
                 app.view.selection.clear();
             }
-            None
+            app.view.box_base = app.view.selection.clone();
+            Some(Drag::Box { x: (pos.x - g.track_x + g.scroll_x) / g.pps, y: pos.y - g.tracks_y + g.scroll_y })
         }
         _ => None,
     }
@@ -1058,6 +1246,14 @@ struct Shot {
     view_h: f32,
     valid: bool,
     drop_line: Option<f32>,
+    /// While dragging: what to say, how wide that is, and where the pointer is.
+    says: Option<(FrameText, f32, Vec2)>,
+    /// Where the drag has snapped to, seconds.
+    snapped: Option<f32>,
+    /// The box being drawn around clips, on screen.
+    boxed: Option<Rect>,
+    /// A gap that was clicked: its row, and from when to when.
+    gap: Option<(usize, f32, f32)>,
     /// In and out points, seconds.
     mark_in: Option<f32>,
     mark_out: Option<f32>,
@@ -1105,12 +1301,12 @@ struct ClipShot {
     enabled: bool,
     selected: bool,
     tint: Color,
-    /// Source time at the clip's start, seconds.
-    src_start: f32,
     /// Filmstrip cells: offset from the clip's left edge, and the thumbnail
     /// once it exists.
     cells: Vec<(f32, Option<TextureId>)>,
-    peaks: Option<std::sync::Arc<Vec<f32>>>,
+    /// Its waveform where it is on screen: offset from the clip's left edge,
+    /// and how loud.
+    peaks: Option<Vec<(f32, f32)>>,
     band: Option<BandShot>,
 }
 
@@ -1199,8 +1395,11 @@ impl Shot {
                     ClipSource::Asset { asset, .. } => proj.assets.get(asset).map(|a| a.name.clone()).unwrap_or_default(),
                     _ => c.name.clone(),
                 };
+                // Effects it was given, and what it has of its own put to use.
+                let own = [ve_engine::intrinsic::MOTION, ve_engine::intrinsic::OPACITY, ve_engine::intrinsic::VOLUME, ve_engine::intrinsic::PANNER];
                 let fx = c.effects.iter().any(|e| {
-                    !e.plugin.id.starts_with("ve.") || e.plugin.id.starts_with("ve.audio.") || e.params.values().any(|p| matches!(p, Param::Animated(_)))
+                    let made = matches!(&c.source, ClipSource::Generator { plugin } if *plugin == e.plugin);
+                    !(made || own.contains(&e.plugin.id.as_str())) || !e.masks.is_empty() || e.params.values().any(|p| matches!(p, Param::Animated(_)))
                 });
                 let asset = match &c.source {
                     ClipSource::Asset { asset, .. } => proj.assets.get(asset).cloned(),
@@ -1208,7 +1407,8 @@ impl Shot {
                 };
                 let start = c.timeline_start.as_seconds_f64() as f32;
                 let len = c.source_range.duration.as_seconds_f64() as f32;
-                let src_start = c.source_range.start.as_seconds_f64() as f32;
+                // Clip time to media time, through its speed.
+                let media = |off: f32| c.media_time(Time::from_seconds_f64(off as f64)).as_seconds_f64() as f32;
                 // Thumbnails for the filmstrip cells that are on screen.
                 let mut cells = Vec::new();
                 if let (ClipKind::Video, Some(a)) = (kind, &asset) {
@@ -1223,14 +1423,15 @@ impl Shot {
                         if clip_x + off + cell_w < 0.0 {
                             continue;
                         }
-                        let t = Time::from_seconds_f64((src_start + off / g.pps) as f64);
+                        let t = Time::from_seconds_f64(media(off / g.pps).max(0.0) as f64);
                         cells.push((off, app.thumb_tex(a, t)));
                     }
                 }
                 let peaks = match (kind, &asset, &c.source) {
                     (ClipKind::Audio, Some(a), ClipSource::Asset { audio_stream, .. }) => app.peaks(a, *audio_stream as usize),
                     _ => None,
-                };
+                }
+                .map(|p| wave(&p, len, g, start, &media));
                 // The name, with what is unusual about its timing, and the
                 // angle a multicam clip shows.
                 let mut label = match c.caption() {
@@ -1264,7 +1465,6 @@ impl Shot {
                     enabled: c.enabled && tr.enabled,
                     selected: app.view.selection.contains(&c.id),
                     tint: tint_of(&asset_name),
-                    src_start,
                     cells,
                     peaks,
                     band,
@@ -1287,6 +1487,14 @@ impl Shot {
             view_h: g.view_h,
             valid,
             drop_line: drop_line.map(|t| t.as_seconds_f64() as f32),
+            says: None,
+            snapped: None,
+            boxed: None,
+            gap: app.view.selected_gap.and_then(|(track, at)| {
+                let row = rows.iter().position(|r| r.id == track)?;
+                let gap = edit::gap_at(seq.track(track)?.1, at)?;
+                Some((row, gap.start.as_seconds_f64() as f32, gap.end().as_seconds_f64() as f32))
+            }),
             mark_in: seq.marks.in_point.map(|t| t.as_seconds_f64() as f32),
             mark_out: seq.marks.out_point.map(|t| t.as_seconds_f64() as f32),
             markers: seq
@@ -1314,6 +1522,14 @@ impl Shot {
         self.headers(p, rect, tracks_y);
         self.playhead(p, rect, track_x);
         self.scrollbars(p, rect);
+        if let Some((text, w, at)) = &self.says {
+            // Above the pointer, and inside the panel.
+            let x = (at.x + 12.0).min(rect.right() - w - 4.0).max(track_x);
+            let y = (at.y - 28.0).max(rect.y + 2.0);
+            let b = Rect::new(x, y, *w, 19.0);
+            p.rect_bordered(b, REEL.chrome_deep, 4.0, 1.0, REEL.line);
+            p.text_centered(b, self.size, if self.valid { self.text } else { REEL.meter_hi }, *text);
+        }
     }
 
     fn ruler(&self, p: &mut Painter, rect: Rect, track_x: f32) {
@@ -1395,6 +1611,19 @@ impl Shot {
             let y = tracks_y + tr.top - self.scroll_y;
             transition(p, Rect::new(x0, y + STRIP_H, (x1 - x0).max(4.0), (tr.height - 1.0 - STRIP_H).max(4.0)), t, self.size, self.accent);
         }
+        // Locked tracks wear diagonal hatching, as NLEs show them.
+        for tr in self.rows.iter().filter(|t| t.locked) {
+            let lane = Rect::new(view.x, tracks_y + tr.top - self.scroll_y, view.w, tr.height);
+            let Some(clip) = p.draw.clip().intersect(&lane) else { continue };
+            p.draw.push_clip(clip);
+            // (It goes with the clips when they scroll.)
+            let mut x = lane.x - lane.h - (self.scroll_x % 12.0);
+            while x < lane.right() {
+                p.line(Vec2::new(x, lane.bottom()), Vec2::new(x + lane.h, lane.y), 1.0, Color::WHITE.with_alpha(0.13));
+                x += 12.0;
+            }
+            p.draw.pop_clip();
+        }
         // The in-to-out range, faintly across the tracks.
         if let Some((a, b)) = self.in_out_span() {
             let (xa, xb) = (track_x + a * self.pps - self.scroll_x, track_x + b * self.pps - self.scroll_x);
@@ -1403,6 +1632,17 @@ impl Shot {
         if let Some(t) = self.drop_line {
             let x = (track_x + t * self.pps - self.scroll_x).round();
             p.rect(Rect::new(x - 1.0, view.y, 2.0, view.h), Color::WHITE.with_alpha(0.8), 0.0);
+        }
+        if let Some((row, a, b)) = self.gap {
+            let (tr, xs) = (&self.rows[row], |t: f32| track_x + t * self.pps - self.scroll_x);
+            p.rect_bordered(Rect::new(xs(a), tracks_y + tr.top - self.scroll_y, (b - a) * self.pps, tr.height - 1.0), Color::WHITE.with_alpha(0.10), 3.0, 1.0, REEL.selected);
+        }
+        if let Some(t) = self.snapped {
+            let x = (track_x + t * self.pps - self.scroll_x).round();
+            p.rect(Rect::new(x - 0.5, view.y, 1.0, view.h), REEL.selected.with_alpha(0.9), 0.0);
+        }
+        if let Some(b) = self.boxed {
+            p.rect_bordered(b, self.accent.with_alpha(0.15), 0.0, 1.0, self.accent);
         }
         if !self.valid {
             p.rect_bordered(view.shrink(1.0, 1.0, 1.0, 1.0), Color::TRANSPARENT, 0.0, 2.0, REEL.meter_hi);
@@ -1450,7 +1690,7 @@ impl Shot {
         let body = Rect::new(r.x, strip.bottom(), r.w, (r.bottom() - strip.bottom()).max(0.0));
         if body.h > 4.0 {
             match c.kind {
-                ClipKind::Audio => waveform(p, body, c.peaks.as_ref().map(|v| v.as_slice()), c.src_start, self.pps),
+                ClipKind::Audio => waveform(p, body, c.peaks.as_deref()),
                 ClipKind::Title => p.rect(body.shrink(4.0, 3.0, 4.0, 3.0), Color::WHITE.with_alpha(0.10), 2.0),
                 ClipKind::Nest => nest_body(p, body),
                 ClipKind::Video => filmstrip(p, body, c.tint, &c.cells),
@@ -1522,11 +1762,6 @@ impl Shot {
                     }
                 }
 
-            }
-            if tr.locked {
-                // Locked tracks wear diagonal hatching, as NLEs show them.
-                let lane = Rect::new(rect.x + HEADER_W, r.y, self.view_w, r.h);
-                let _ = lane;
             }
         }
         p.draw.pop_clip();
@@ -1603,32 +1838,40 @@ fn speed_badge(r: &Retime) -> Option<String> {
 
 /// A tick every frame, ¼ s, ½ s, 1, 2, 5 … s, whichever keeps labels apart.
 fn tick_step(pps: f32) -> f32 {
-    for step in [1.0 / 24.0, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 300.0] {
+    for step in [1.0 / 24.0, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 300.0, 600.0, 1800.0, 3600.0, 7200.0] {
         if step * pps >= 76.0 {
             return step;
         }
     }
-    600.0
+    21600.0
 }
 
-/// The clip's waveform from its asset's peaks (100 per second): each 3 px
-/// column shows the loudest peak it covers. Square-rooted, so quiet passages
-/// still read. A flat line until the peaks are computed.
-fn waveform(p: &mut Painter, r: Rect, peaks: Option<&[f32]>, src_start: f32, pps: f32) {
+/// A clip's waveform from its asset's peaks (100 per second), where it is on
+/// screen: each 3 px column has the loudest peak it covers.
+fn wave(peaks: &[f32], len: f32, g: &Geo, start: f32, media: &dyn Fn(f32) -> f32) -> Vec<(f32, f32)> {
+    let rate = ve_engine::PEAKS_PER_SECOND as f32;
+    let left = start * g.pps - g.scroll_x;
+    let first = ((-left).max(0.0) / 3.0) as usize;
+    let last = ((len * g.pps).min(g.view_w - left).max(0.0) / 3.0).ceil() as usize;
+    (first..last)
+        .map(|i| {
+            let x = i as f32 * 3.0;
+            let (a, b) = (media(x / g.pps) * rate, media((x + 3.0) / g.pps) * rate);
+            let i0 = a.min(b).max(0.0) as usize;
+            let i1 = (a.max(b).max(0.0) as usize).max(i0 + 1).min(peaks.len());
+            (x, peaks.get(i0..i1).map_or(0.0, |s| s.iter().copied().fold(0.0, f32::max)))
+        })
+        .collect()
+}
+
+/// [`wave`], drawn. Square-rooted, so quiet passages still read. A flat line
+/// until the peaks are computed.
+fn waveform(p: &mut Painter, r: Rect, peaks: Option<&[(f32, f32)]>) {
     let mid = r.center().y;
     p.rect(Rect::new(r.x, mid - 0.5, r.w, 1.0), REEL.wave.with_alpha(0.35), 0.0);
-    let Some(peaks) = peaks else { return };
-    let rate = ve_engine::PEAKS_PER_SECOND as f32;
-    let (left, right) = (r.x.max(p.draw.clip().x - 3.0), r.right().min(p.draw.clip().right() + 3.0));
-    let mut x = r.x + ((left - r.x) / 3.0).floor() * 3.0;
-    while x < right {
-        let t0 = src_start + (x - r.x) / pps;
-        let t1 = src_start + (x + 3.0 - r.x) / pps;
-        let (i0, i1) = ((t0 * rate) as usize, ((t1 * rate) as usize).max((t0 * rate) as usize + 1));
-        let a = peaks.get(i0..i1.min(peaks.len())).map(|s| s.iter().cloned().fold(0.0, f32::max)).unwrap_or(0.0);
+    for (x, a) in peaks.unwrap_or_default() {
         let h = (a.sqrt() * r.h * 0.95).max(1.0);
-        p.rect(Rect::new(x, mid - h * 0.5, 2.0, h), REEL.wave.with_alpha(0.8), 0.0);
-        x += 3.0;
+        p.rect(Rect::new(r.x + x, mid - h * 0.5, 2.0_f32.min(r.w - x), h), REEL.wave.with_alpha(0.8), 0.0);
     }
 }
 
@@ -1714,16 +1957,20 @@ struct MenuInfo {
     track_kind: Option<TrackKind>,
     can_delete_track: bool,
     has_source: bool,
+    /// Something has been copied.
+    has_copied: bool,
+    /// It is in a gap that can be closed.
+    gap: bool,
 }
 
 impl MenuInfo {
-    fn of(p: &Project, seq: &Sequence, target: Hit, selection: &[ClipId], has_source: bool) -> Self {
+    fn of(p: &Project, seq: &Sequence, target: Hit, selection: &[ClipId], has_source: bool, has_copied: bool, gap: bool) -> Self {
         let clip = match target {
             Hit::Clip { clip, .. } => p.find_clip(clip).map(|(_, _, c)| c.clone()),
             _ => None,
         };
         let track = match target {
-            Hit::Clip { track, .. } | Hit::Header(track, _) | Hit::Empty(track) => seq.track(track).map(|(_, t)| t.clone()),
+            Hit::Clip { track, .. } | Hit::Header(track, _) | Hit::HeaderEdge(track) | Hit::Empty(track) => seq.track(track).map(|(_, t)| t.clone()),
             _ => None,
         };
         let kind = track.as_ref().map(|t| t.kind);
@@ -1737,6 +1984,8 @@ impl MenuInfo {
             track_kind: kind,
             can_delete_track: kind.is_some_and(|k| k == TrackKind::Caption || seq.tracks.iter().filter(|t| t.kind == k).count() > 1),
             has_source,
+            has_copied,
+            gap,
         }
     }
 }
@@ -1782,6 +2031,10 @@ fn menu_items(ui: &mut Ui, info: &MenuInfo, target: Hit, _at: Time) -> Option<Ch
             item(ui, if info.clip_on { "Disable" } else { "Enable" }, true, Choice::Enable(!info.clip_on));
             item(ui, "Unlink", info.clip_linked, Choice::Unlink);
             ui.menu_separator();
+            item(ui, "Cut", true, Choice::Do(A::Cut));
+            item(ui, "Copy", true, Choice::Do(A::Copy));
+            item(ui, "Paste Attributes", info.has_copied, Choice::Do(A::PasteAttributes));
+            ui.menu_separator();
             item(ui, "Speed/Duration…", true, Choice::Do(A::Speed));
             item(ui, "Frame Hold", !info.clip_audio, Choice::Do(A::FrameHold));
             item(ui, "Audio Channels…", info.clip_audio, Choice::Do(A::Channels));
@@ -1816,7 +2069,12 @@ fn menu_items(ui: &mut Ui, info: &MenuInfo, target: Hit, _at: Time) -> Option<Ch
             ui.menu_separator();
             item(ui, "Add Marker", true, Choice::Do(A::AddMarker));
         }
-        Hit::Header(track, _) | Hit::Empty(track) => {
+        Hit::Header(track, _) | Hit::HeaderEdge(track) | Hit::Empty(track) => {
+            if matches!(target, Hit::Empty(_)) {
+                item(ui, "Close Gap", info.gap, Choice::Do(A::CloseGap));
+                item(ui, "Paste at Playhead", info.has_copied, Choice::Do(A::Paste));
+                ui.menu_separator();
+            }
             if info.track_kind == Some(TrackKind::Caption) {
                 if matches!(target, Hit::Empty(_)) {
                     item(ui, "Add Caption Here", true, Choice::AddCaptionHere);

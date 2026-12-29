@@ -333,8 +333,10 @@ fn tracks_and_timeline_context_menus() {
     ui.push(InputEvent::PointerButton { button: PointerButton::Secondary, pressed: false });
     frame(&mut ui, &mut app);
     assert!(matches!(app.view.timeline_menu, Some((ve_ui::Hit::Clip { .. }, _))), "the clip's menu is open");
-    // The first item, "Disable", just below the pointer.
-    ui.push(InputEvent::PointerMoved { pos: Vec2::new(at(5.0) + 30.0, 815.0 + 14.0) });
+    shot(&mut ui, &mut app, "clip-menu.png");
+    // The first item, "Disable": the menu opens upwards, there being no room
+    // for it below (clip-menu.png).
+    ui.push(InputEvent::PointerMoved { pos: Vec2::new(at(5.0) + 30.0, 501.0) });
     frame(&mut ui, &mut app);
     ui.push(InputEvent::PointerButton { button: PointerButton::Primary, pressed: true });
     frame(&mut ui, &mut app);
@@ -601,6 +603,14 @@ fn frame(ui: &mut Ui, app: &mut EditorUi) {
     ui.begin_frame(info);
     app.ui(ui);
     let _ = ui.end_frame();
+}
+
+/// A frame of a UI in use (its popups, drags and all), as a picture.
+fn shot(ui: &mut Ui, app: &mut EditorUi, name: &str) {
+    ui.begin_frame(FrameInfo { screen_size: Vec2::new(2000.0, 1129.0), scale: 1.0, dt: 1.0 / 60.0 });
+    app.ui(ui);
+    let out = ui.end_frame();
+    save(&out, 2000, 1129, name);
 }
 
 fn clip_on(app: &EditorUi, track: usize, i: usize) -> Arc<Clip> {
@@ -1507,4 +1517,254 @@ fn stabilizer_in_effect_controls() {
         }
     });
     assert_eq!(has(&app.engine), 1);
+}
+
+/// The timeline by hand. At this size V2's row is at y 815, V1's 870; the
+/// tracks begin at x 831, 78 px to the second.
+struct Hand {
+    ui: Ui,
+    app: EditorUi,
+}
+
+impl Hand {
+    fn new() -> Hand {
+        let mut h = Hand { app: editor(), ui: Ui::with_rasterizer(ve_ui::theme(), ve_ui::ui_font(FONT)) };
+        for _ in 0..4 {
+            h.frame();
+        }
+        h
+    }
+    fn frame(&mut self) {
+        frame(&mut self.ui, &mut self.app);
+    }
+    fn to(&mut self, s: f32, y: f32) {
+        self.ui.push(InputEvent::PointerMoved { pos: Vec2::new(831.0 + s * 78.0, y) });
+        self.frame();
+    }
+    fn button(&mut self, pressed: bool) {
+        self.ui.push(InputEvent::PointerButton { button: PointerButton::Primary, pressed });
+        self.frame();
+    }
+    fn mods(&mut self, m: Modifiers) {
+        self.ui.push(InputEvent::ModifiersChanged(m));
+        self.frame();
+    }
+    /// Press at the first, go to the second; not let go yet.
+    fn pull(&mut self, a: (f32, f32), b: (f32, f32)) {
+        self.to(a.0, a.1);
+        self.button(true);
+        for k in 1..=8 {
+            let t = k as f32 / 8.0;
+            self.to(a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+        }
+    }
+    fn drag(&mut self, a: (f32, f32), b: (f32, f32)) {
+        self.pull(a, b);
+        self.button(false);
+        self.frame();
+    }
+    fn key(&mut self, k: Key, m: Modifiers) {
+        press(&mut self.ui, &mut self.app, k, m);
+        self.frame();
+    }
+    /// What the engine last did is `label`; then this is on `track`: (start,
+    /// end), in seconds, to the hundredth.
+    fn after(&mut self, label: &str, track: usize) -> Vec<(f64, f64)> {
+        wait(&self.app.engine, |c| c.published().undo_label.as_deref() == Some(label));
+        self.frame();
+        self.on(track)
+    }
+    fn on(&self, track: usize) -> Vec<(f64, f64)> {
+        let r = |t: Time| (t.as_seconds_f64() * 100.0).round() / 100.0;
+        self.app.engine.snapshot().active().unwrap().tracks[track].clips.iter().map(|c| (r(c.timeline_start), r(c.timeline_range().end()))).collect()
+    }
+    fn undo(&mut self, to: &[(f64, f64)], track: usize) {
+        self.app.engine.undo();
+        let since = Instant::now();
+        while self.on(track) != to {
+            assert!(since.elapsed() < Duration::from_secs(5), "{:?}", self.on(track));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        self.frame();
+    }
+}
+
+const CMD: Modifiers = Modifiers { logo: true, ..Modifiers::NONE };
+const ALT: Modifiers = Modifiers { alt: true, ..Modifiers::NONE };
+const SHIFT: Modifiers = Modifiers { shift: true, ..Modifiers::NONE };
+
+/// Clips are boxed, moved together, put over others, duplicated; a trim
+/// stops where it must; a click is only a click.
+#[test]
+fn many_clips_by_hand() {
+    let mut h = Hand::new();
+    let v2 = [(3.0, 8.0), (10.0, 14.0)];
+    assert_eq!(h.on(1), v2);
+    let [dock, title] = [0, 1].map(|i| clip_on(&h.app, 1, i).id);
+    // A box from the empty start of V2 to within the title: V2's two.
+    h.drag((1.0, 800.0), (10.5, 822.0));
+    assert_eq!(h.app.view.selection, [dock, title]);
+    // Both a second later, neither snapped off its frame.
+    h.app.view.snap = false;
+    h.drag((5.0, 815.0), (6.0, 815.0));
+    assert_eq!(h.after("Move", 1), [(4.0, 9.0), (11.0, 15.0)]);
+    h.undo(&v2, 1);
+    // A click on one of them leaves that one.
+    h.to(5.0, 815.0);
+    h.button(true);
+    h.button(false);
+    assert_eq!(h.app.view.selection, [dock]);
+    // Over the title: its start goes.
+    h.drag((5.0, 815.0), (9.0, 815.0));
+    assert_eq!(h.after("Move", 1), [(7.0, 12.0), (12.0, 14.0)]);
+    h.undo(&v2, 1);
+    // Down onto V1, through what is there; its sound tracks are untouched.
+    let v1 = h.on(0);
+    h.drag((4.0, 815.0), (4.0, 870.0));
+    assert_eq!(h.after("Move", 0)[..3], [(0.0, 3.0), (3.0, 8.0), v1[2]]);
+    assert_eq!(h.on(2)[..2], [(0.0, 6.0), (6.0, 8.0)]);
+    h.undo(&v2, 1);
+    // With Alt, a copy goes and it stays; the copy is what is selected.
+    h.pull((5.0, 815.0), (17.0, 815.0));
+    h.mods(ALT);
+    h.button(false);
+    h.mods(Modifiers::NONE);
+    // (How far depends on how much the timeline scrolled to it, at the end.)
+    let now = h.after("Duplicate", 1);
+    assert!(now[..2] == v2 && now[2].0 >= 14.0 && (now[2].1 - now[2].0 - 5.0).abs() < 0.02, "{now:?}");
+    assert_eq!(h.app.view.selection, [clip_on(&h.app, 1, 2).id]);
+    h.undo(&v2, 1);
+    h.app.view.scroll_x = 0.0;
+    h.frame();
+    // Its end pulled far to the right stops at the title.
+    h.drag((7.98, 806.0), (12.0, 806.0));
+    assert_eq!(h.after("Trim", 1), [(3.0, 10.0), (10.0, 14.0)]);
+    h.undo(&v2, 1);
+    // A shaky click moves nothing.
+    h.drag((5.0, 815.0), (5.02, 815.0));
+    assert_eq!(h.on(1), v2);
+    // Snapping: dropped a little short of 8 s, it is at the cut there.
+    h.app.view.snap = true;
+    h.pull((11.0, 815.0), (9.06, 815.0));
+    shot(&mut h.ui, &mut h.app, "timeline-drag.png");
+    h.button(false);
+    assert_eq!(h.after("Move", 1), [(3.0, 8.0), (8.0, 12.0)]);
+}
+
+/// Cut, copy, paste; attributes; select all; the gap between two clips; the
+/// keys that trim to the playhead and nudge.
+#[test]
+fn timeline_from_the_keyboard() {
+    let mut h = Hand::new();
+    let v2 = [(3.0, 8.0), (10.0, 14.0)];
+    let v1 = h.on(0);
+    h.app.view.selection = vec![clip_on(&h.app, 1, 0).id];
+    h.key(Key::C, CMD);
+    h.app.engine.seek(Time::from_seconds(20));
+    h.frame();
+    let seq = h.app.engine.snapshot().active().unwrap().clone();
+    h.app.view.targeted = [seq.tracks[1].id].into();
+    h.key(Key::V, CMD);
+    assert_eq!(h.after("Paste", 1), [(3.0, 8.0), (10.0, 14.0), (20.0, 25.0)]);
+    for _ in 0..3 {
+        h.frame();
+    }
+    assert_eq!(h.app.engine.playhead(), Time::from_seconds(25), "ready for the next");
+    h.key(Key::X, CMD);
+    assert_eq!(h.after("Cut", 1), v2);
+    h.undo(&[(3.0, 8.0), (10.0, 14.0), (20.0, 25.0)], 1);
+    h.undo(&v2, 1);
+    // Half the size, given to V1's three clips.
+    let c = clip_on(&h.app, 1, 0);
+    let motion = c.effects.iter().find(|e| e.plugin.id == ve_engine::intrinsic::MOTION).unwrap().id;
+    h.app.engine.execute(Command::SetEffectParam { clip: c.id, effect: motion, param: "scale".into(), value: Some(Param::Constant(Value::Float(50.0))) });
+    h.after("Change scale", 1);
+    h.app.view.selection = vec![c.id];
+    h.key(Key::C, CMD);
+    h.app.view.selection = (0..3).map(|i| clip_on(&h.app, 0, i).id).collect();
+    h.key(Key::V, Modifiers { alt: true, ..CMD });
+    h.after("Paste Attributes", 1);
+    for i in 0..3 {
+        let c = clip_on(&h.app, 0, i);
+        assert!(c.effects.iter().any(|e| e.params.get("scale") == Some(&Param::Constant(Value::Float(50.0)))), "clip {i}");
+    }
+    assert_eq!(h.on(0), v1);
+    h.key(Key::A, CMD);
+    assert_eq!(h.app.view.selection.len(), 2 + 3 + 3 + 1);
+    h.key(Key::A, Modifiers { shift: true, ..CMD });
+    assert!(h.app.view.selection.is_empty());
+
+    // The gap on V2, from 8 to 10: clicked, and closed.
+    h.to(9.0, 815.0);
+    h.button(true);
+    h.button(false);
+    assert!(h.app.view.selected_gap.is_some());
+    h.key(Key::Delete, Modifiers::NONE);
+    assert_eq!(h.after("Close Gap", 1), [(3.0, 8.0), (8.0, 12.0)]);
+    h.undo(&v2, 1);
+
+    // Nudged by a frame, and by five back.
+    h.app.view.selection = vec![clip_on(&h.app, 1, 1).id];
+    h.key(Key::ArrowRight, ALT);
+    assert_eq!(h.after("Move", 1)[1], (10.04, 14.04));
+    h.undo(&v2, 1);
+    h.key(Key::ArrowLeft, Modifiers { alt: true, ..SHIFT });
+    assert_eq!(h.after("Move", 1)[1], (9.79, 13.79));
+    h.undo(&v2, 1);
+
+    // Q: what is before the playhead of V1's first goes, and it closes up;
+    // W: what is after it.
+    h.app.view.targeted = [seq.tracks[0].id].into();
+    h.app.engine.seek(Time::from_seconds(2));
+    h.frame();
+    h.key(Key::Q, Modifiers::NONE);
+    assert_eq!(h.after("Ripple Trim", 0)[..2], [(0.0, 4.0), (4.0, 6.0)]);
+    assert_eq!(h.on(2)[..2], [(0.0, 4.0), (4.0, 6.0)], "its sound with it");
+    assert_eq!(h.app.engine.playhead(), Time::ZERO);
+    h.undo(&v1, 0);
+    h.app.engine.seek(Time::from_seconds(2));
+    h.frame();
+    h.key(Key::W, Modifiers::NONE);
+    assert_eq!(h.after("Ripple Trim", 0)[..2], [(0.0, 2.0), (2.0, 4.0)]);
+}
+
+/// The view: a track made taller by its header's edge, everything in sight
+/// and back, zooming about the playhead, and a drag that scrolls.
+#[test]
+fn timeline_zooms_scrolls_and_grows() {
+    let mut h = Hand::new();
+    let seq = h.app.engine.snapshot().active().unwrap().clone();
+    let (pps, end) = (h.app.view.pps, seq.extent().as_seconds_f64() as f32);
+    h.key(Key::Backslash, Modifiers::NONE);
+    let fit = h.app.view.pps;
+    assert!((900.0..1100.0).contains(&(fit * end)), "{} px", fit * end);
+    h.key(Key::Backslash, Modifiers::NONE);
+    assert_eq!(h.app.view.pps, pps);
+    // Zoomed in, the playhead (2 s) stays where it is on screen.
+    let x = |h: &Hand| h.app.engine.playhead().as_seconds_f64() as f32 * h.app.view.pps - h.app.view.scroll_x;
+    let was = x(&h);
+    h.key(Key::Equal, Modifiers::NONE);
+    h.key(Key::Equal, Modifiers::NONE);
+    assert!(h.app.view.pps > pps * 1.5 && (x(&h) - was).abs() < 1.0);
+    h.key(Key::Minus, Modifiers::NONE);
+    h.key(Key::Minus, Modifiers::NONE);
+    // (Back at the start of it, to the pixel or so.)
+    h.app.view.scroll_x = 0.0;
+    h.frame();
+    // V2's lower edge, 836 or so, under its header.
+    h.drag((-1.0, 835.0), (-1.0, 875.0));
+    let tall = h.app.view.track_heights[&seq.tracks[1].id];
+    assert!((84.0..88.0).contains(&tall), "{tall}");
+    h.app.view.track_heights.clear();
+    h.frame();
+    // Held at the right end, a drag brings the rest along.
+    h.app.view.pps = 200.0;
+    h.frame();
+    h.pull((3.0, 815.0), (13.95, 815.0));
+    let start = h.app.view.scroll_x;
+    for _ in 0..30 {
+        h.frame();
+    }
+    assert!(h.app.view.scroll_x > start + 50.0, "{start} → {}", h.app.view.scroll_x);
+    assert!(h.app.next_frame_in().is_some(), "it goes on without the pointer moving");
 }
