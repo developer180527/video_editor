@@ -180,6 +180,11 @@ pub trait Encoder: Send {
 pub trait MediaBackend: Send + Sync {
     fn name(&self) -> &str;
     fn probe(&self, media: &Resolved) -> Result<MediaInfo, MediaError>;
+    /// The timecode the file gives its first frame, if it gives one: how
+    /// other editors, and EDLs, name its frames.
+    fn timecode(&self, _media: &Resolved) -> Option<Time> {
+        None
+    }
     fn open_video(&self, media: &Resolved) -> Result<Box<dyn VideoDecoder>, MediaError>;
     /// Like `open_video`, but frames may stay in GPU memory
     /// ([`FrameData::Native`]) when the hardware decodes them: for a consumer

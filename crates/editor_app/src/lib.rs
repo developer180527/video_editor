@@ -188,7 +188,7 @@ impl ShellApp for App {
                     self.pick = Some(r);
                     FileDialog::OpenMedia
                 }
-                HostRequest::ExportCaptions { ref default_name, ref extension } => {
+                HostRequest::ExportCaptions { ref default_name, ref extension } | HostRequest::ExportTimeline { ref default_name, ref extension } => {
                     let d = FileDialog::SaveMedia { default_name: default_name.clone(), extension: extension.clone() };
                     self.pick = Some(r);
                     d
@@ -238,6 +238,7 @@ impl ShellApp for App {
             Some(HostRequest::AttachProxy(asset)) => return self.ui.attach_proxy(asset, &paths[0]),
             Some(HostRequest::RelinkMedia(asset)) => return self.ui.relink(asset, &paths[0]),
             Some(HostRequest::ExportCaptions { .. }) => return self.ui.write_captions(&paths[0]),
+            Some(HostRequest::ExportTimeline { .. }) => return self.ui.write_timeline(&paths[0]),
             _ => {}
         }
         let e = &self.ui.engine;

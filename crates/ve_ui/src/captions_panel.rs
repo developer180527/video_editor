@@ -158,7 +158,7 @@ impl EditorUi {
             let lang = t.captions.as_ref().map(|c| c.language.trim()).filter(|l| !l.is_empty()).map(|l| format!(".{}", l.replace(['/', '\\', ':'], "-"))).unwrap_or_default();
             let extension = f.extension().to_string();
             self.requests.push(HostRequest::ExportCaptions { default_name: format!("{}{lang}.{extension}", self.snap().name), extension });
-        } else if cancel || r.cancelled || r.clicked_outside {
+        } else if cancel || r.cancelled {
             self.view.dialog = None;
         }
     }

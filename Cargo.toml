@@ -25,6 +25,7 @@ ve_plugin_host = { path = "crates/ve_plugin_host" }
 ve_engine = { path = "crates/ve_engine" }
 ve_builtins = { path = "crates/ve_builtins" }
 ve_media = { path = "crates/ve_media" }
+ve_exchange = { path = "crates/ve_exchange" }
 ve_ui = { path = "crates/ve_ui" }
 media_ffmpeg = { path = "crates/media_ffmpeg" }
 platform_winit = { path = "crates/platform_winit" }

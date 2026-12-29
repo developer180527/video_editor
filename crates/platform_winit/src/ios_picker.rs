@@ -115,7 +115,7 @@ pub fn present(window: &Window, d: FileDialog, proxy: EventLoopProxy<UserEvent>)
     let types: Vec<String> = match d {
         FileDialog::OpenMedia => {
             let known = ["public.movie", "public.audio", "public.image"].map(String::from);
-            known.into_iter().chain(["srt", "vtt"].into_iter().flat_map(types_of)).collect()
+            known.into_iter().chain(["srt", "vtt", "otio", "fcpxml", "xml", "edl"].into_iter().flat_map(types_of)).collect()
         }
         FileDialog::OpenFonts => vec!["public.font".into()],
         FileDialog::OpenLuts => types_of("cube"),

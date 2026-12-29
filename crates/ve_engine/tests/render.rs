@@ -9,7 +9,7 @@ use std::time::Duration;
 use ve_engine::*;
 use ve_model::*;
 use ve_render::Compositor;
-use ve_time::Time;
+use ve_time::{Rate, Time};
 
 /// Make a test clip with the `ffmpeg` CLI, once. Tests run in parallel: a
 /// lock makes the others wait for the first, and ffmpeg writes to a
@@ -982,4 +982,135 @@ fn stabilizing_holds_a_shaken_shot() {
             }
         }
     }
+}
+
+/// A sequence of real files goes out in every format and comes back into
+/// another project: the same cuts of the same files, by their timecode where
+/// that is how the format counts. Files that moved are found beside the
+/// timeline; missing ones are offline until one is linked.
+#[test]
+fn timelines_go_out_and_come_back() {
+    let make = |name: &str, tc: &str, hz: &str| {
+        let (v, a) = ("testsrc2=size=320x180:rate=25:duration=8", format!("sine=frequency={hz}:duration=8"));
+        generated(name, &["-f", "lavfi", "-i", v, "-f", "lavfi", "-i", &a, "-c:v", "mpeg4", "-q:v", "4", "-c:a", "aac", "-timecode", tc, "-shortest"])
+    };
+    let (Some(one), Some(two)) = (make("tc_one.mov", "01:00:00:00", "300"), make("tc_two.mov", "10:20:30:05", "500")) else { return eprintln!("skipped: no ffmpeg CLI") };
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("exchange");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("media")).unwrap();
+    let copied: Vec<PathBuf> = [&one, &two].iter().map(|f| { let to = dir.join("media").join(f.file_name().unwrap()); std::fs::copy(f, &to).unwrap(); to }).collect();
+    let ffmpeg = media_ffmpeg::Ffmpeg::new();
+    let tc = |f: &PathBuf| ve_ports::MediaBackend::timecode(&ffmpeg, &ve_ports::Resolved { path: Some(f.clone()), guard: Box::new(()) });
+    let at = |s: &str| ve_time::Timecode::parse(s, Rate::FPS_25);
+    assert_eq!([tc(&one), tc(&two)], [at("01:00:00:00"), at("10:20:30:05")]);
+
+    let platform = || platform_headless::platform(&dir, Arc::new(media_ffmpeg::Ffmpeg::new()));
+    let mut e = Engine::new(platform());
+    e.new_project("t");
+    let assets: Vec<AssetId> = copied.iter().map(|f| e.import(f.to_str().unwrap()).unwrap()).collect();
+    // One 1–3 s of the first, then 2–5 s of the second, a dissolve between;
+    // at 25, as the media.
+    let mut seq = (**e.snapshot().active().unwrap()).clone();
+    seq.id = SequenceId::new();
+    seq.name = "Cut".into();
+    seq.format.rate = Rate::FPS_25;
+    let id = seq.id;
+    e.execute(ve_engine::Command::AddSequence { sequence: Arc::new(seq) }).unwrap();
+    e.execute(ve_engine::Command::SetActiveSequence { sequence: Some(id) }).unwrap();
+    let s = Time::from_seconds;
+    for (a, from, len, to) in [(0, 1, 2, 0), (1, 2, 3, 2)] {
+        let snap = e.snapshot();
+        let seq = snap.active().unwrap();
+        let (_, mut items) = clips_for_asset(e.plugins(), seq, &snap.assets[&assets[a]], s(len), None, None);
+        items.iter_mut().for_each(|(_, c)| Arc::make_mut(c).source_range = ve_time::TimeRange::new(s(from), s(len)));
+        e.execute(edit::overwrite(&snap, id, s(to), &items).unwrap()).unwrap();
+    }
+    let half = Time::from_seconds_f64(0.4);
+    let second = e.snapshot().active().unwrap().tracks[0].clips[1].id;
+    let t = Transition { id: EffectId::new(), plugin: intrinsic::plugin_ref(intrinsic::DISSOLVE), before: half, after: half, params: Default::default() };
+    e.execute(edit::set_transition(&e.snapshot(), second, Edge::Start, Some(t)).unwrap()).unwrap();
+    // (Something no other editor has.)
+    let fx = Effect { id: EffectId::new(), plugin: intrinsic::plugin_ref(intrinsic::GRADE), enabled: true, params: Default::default(), masks: Default::default() };
+    e.execute(ve_engine::Command::AddEffect { clip: second, index: 2, effect: Arc::new(fx) }).unwrap();
+
+    type Row = (bool, String, f64, f64, f64, Option<(f64, f64)>);
+    let rows = |p: &Snapshot| -> Vec<Row> {
+        let q = p.active().unwrap();
+        let r = |t: Time| (t.as_seconds_f64() * 100.0).round() / 100.0;
+        let name = |c: &Clip| if let ClipSource::Asset { asset, .. } = &c.source { p.assets[asset].name.clone() } else { String::new() };
+        q.tracks.iter().flat_map(|t| t.clips.iter().map(move |c| (t.kind == TrackKind::Audio, c))).map(|(a, c)| (a, name(c), r(c.timeline_start), r(c.source_range.duration), r(c.source_range.start), c.transition_in.as_ref().map(|t| (r(t.before), r(t.after))))).collect()
+    };
+    let want = rows(&e.snapshot());
+    assert_eq!(want.len(), 4);
+    let report = |e: &mut Engine| e.drain_events().into_iter().find_map(|x| if let Event::Report(r) = x { Some(r) } else { None }).expect("a report");
+    e.drain_events();
+    for f in TimelineFormat::ALL {
+        let to = dir.join(format!("cut.{}", f.extension()));
+        e.export_timeline(&MediaRef(format!("file:{}", to.display())), f).unwrap();
+        assert!(report(&mut e).notes.iter().any(|n| n.contains("grades")), "{f:?}");
+        let mut other = Engine::new(platform());
+        other.new_project("other");
+        // An EDL is read at the open sequence's rate: 25.
+        let mut q = (**other.snapshot().active().unwrap()).clone();
+        (q.id, q.format.rate) = (SequenceId::new(), Rate::FPS_25);
+        let q_id = q.id;
+        other.execute(ve_engine::Command::AddSequence { sequence: Arc::new(q) }).unwrap();
+        other.execute(ve_engine::Command::SetActiveSequence { sequence: Some(q_id) }).unwrap();
+        other.drain_events();
+        other.import_any(to.to_str().unwrap()).unwrap();
+        let r = report(&mut other);
+        assert!(!r.summary.contains("not found"), "{f:?}: {}", r.summary);
+        let mut got = rows(&other.snapshot());
+        if f == TimelineFormat::Edl {
+            // Its dissolve is all after the cut, which comes that much sooner.
+            assert_eq!(got[..2], [(false, "tc_one.mov".into(), 0.0, 1.6, 1.0, None), (false, "tc_two.mov".into(), 1.6, 3.4, 1.6, Some((0.0, 0.8)))]);
+            got.drain(..2);
+            assert_eq!(got, want[2..]);
+        } else {
+            assert_eq!(got, want, "{f:?}");
+        }
+        assert_eq!(other.snapshot().assets.len(), 2, "{f:?}");
+        assert_eq!(other.undo_label(), Some("Import Timeline"));
+        let sequences = other.snapshot().sequences.len();
+        assert!(other.undo() && other.snapshot().sequences.len() == sequences - 1 && other.snapshot().assets.is_empty());
+    }
+
+    // The folder moved, timelines and all: found beside them.
+    let moved = dir.with_file_name("exchange moved");
+    let _ = std::fs::remove_dir_all(&moved);
+    std::fs::create_dir_all(&moved).unwrap();
+    std::fs::rename(dir.join("media"), moved.join("media")).unwrap();
+    std::fs::copy(dir.join("cut.fcpxml"), moved.join("cut.fcpxml")).unwrap();
+    let mut other = Engine::new(platform());
+    other.new_project("other");
+    other.drain_events();
+    other.import_any(moved.join("cut.fcpxml").to_str().unwrap()).unwrap();
+    assert!(!report(&mut other).summary.contains("not found"));
+    assert_eq!(rows(&other.snapshot()), want);
+    // Without them: offline, but all there; linking one links the other.
+    let mut other = Engine::new(platform());
+    other.new_project("other");
+    other.drain_events();
+    other.import_any(dir.join("cut.xml").to_str().unwrap()).unwrap();
+    let r = report(&mut other);
+    assert!(r.summary.contains("2 files were not found: tc_one.mov, tc_two.mov"), "{}", r.summary);
+    assert_eq!(rows(&other.snapshot()), want);
+    let first = other.snapshot().assets.values().find(|a| a.name == "tc_one.mov").unwrap().id;
+    other.relink(first, moved.join("media/tc_one.mov").to_str().unwrap()).unwrap();
+    assert!(other.snapshot().assets.values().all(|a| a.media.0.contains("exchange moved")), "both");
+    // Already in the bin, however it is called there now (an iPad's way).
+    let mut other = Engine::new(platform());
+    other.new_project("other");
+    for f in [&one, &two] {
+        other.import(f.to_str().unwrap()).unwrap();
+    }
+    other.drain_events();
+    other.import_any(dir.join("cut.otio").to_str().unwrap()).unwrap();
+    assert!(!report(&mut other).summary.contains("not found"));
+    assert_eq!((rows(&other.snapshot()), other.snapshot().assets.len()), (want, 2));
+    // A damaged one changes nothing.
+    std::fs::write(dir.join("bad.xml"), "<xmeml><sequence>").unwrap();
+    let before = other.snapshot();
+    assert!(other.import_any(dir.join("bad.xml").to_str().unwrap()).unwrap_err().to_string().contains("damaged"));
+    assert_eq!(before, other.snapshot());
 }

@@ -16,6 +16,7 @@ ve_render.workspace = true
 ve_playback.workspace = true
 ve_plugin_host.workspace = true
 ve_media.workspace = true
+ve_exchange.workspace = true
 wgpu.workspace = true
 serde.workspace = true
 serde_json.workspace = true

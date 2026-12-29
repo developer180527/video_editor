@@ -3087,6 +3087,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "ve_command",
+ "ve_exchange",
  "ve_media",
  "ve_model",
  "ve_playback",
@@ -3096,6 +3097,16 @@ dependencies = [
  "ve_text",
  "ve_time",
  "wgpu",
+]
+
+[[package]]
+name = "ve_exchange"
+version = "0.1.0"
+dependencies = [
+ "roxmltree",
+ "serde_json",
+ "ve_model",
+ "ve_time",
 ]
 
 [[package]]

@@ -1,0 +1,13 @@
+[package]
+name = "ve_exchange"
+description = "Timelines to and from other editors: OpenTimelineIO, Final Cut Pro XML (old and new), EDL. Text in, text out."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ve_time.workspace = true
+ve_model.workspace = true
+serde_json.workspace = true
+roxmltree = "0.21"

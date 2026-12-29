@@ -67,6 +67,7 @@ enum Request {
     Import(Vec<String>),
     ClipLut(ve_model::ClipId, Option<String>),
     ExportCaptions(ve_model::TrackId, MediaRef, crate::CaptionFormat),
+    ExportTimeline(MediaRef, crate::TimelineFormat),
     /// Import a file and lay it on `track` at `at` (a finished voice-over).
     ImportPlaced { picked: String, track: ve_model::TrackId, at: Time },
     NewProject(String),
@@ -290,6 +291,11 @@ impl Engine {
                                 let _ = etx.send(Event::Error(format!("Could not export the captions: {err}")));
                             }
                         }
+                        Request::ExportTimeline(to, format) => {
+                            if let Err(err) = self.export_timeline(&to, format) {
+                                let _ = etx.send(Event::Error(format!("Could not export the timeline: {err}")));
+                            }
+                        }
                         Request::ImportPlaced { picked, track, at } => {
                             flush(&mut self, Some("Adding the voice-over".into()), adopted);
                             if let Err(err) = self.import_placed(&picked, track, at) {
@@ -480,6 +486,12 @@ impl EngineClient {
     /// Write `track`'s captions to `to`.
     pub fn export_captions(&self, track: ve_model::TrackId, to: MediaRef, format: crate::CaptionFormat) {
         self.send(Request::ExportCaptions(track, to, format));
+    }
+
+    /// Write the active sequence to `to` for another editor. An
+    /// [`Event::Report`] says what did not carry over.
+    pub fn export_timeline(&self, to: MediaRef, format: crate::TimelineFormat) {
+        self.send(Request::ExportTimeline(to, format));
     }
 
     pub fn new_project(&self, name: &str) {

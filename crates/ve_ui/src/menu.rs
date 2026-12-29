@@ -25,6 +25,8 @@ pub enum Action {
     Export,
     /// A caption track to an SRT or WebVTT file.
     ExportCaptions,
+    /// The sequence, for another editor.
+    ExportTimeline,
     Undo,
     Redo,
     Cut,
@@ -173,6 +175,7 @@ impl EditorUi {
             .sep()
             .on("Export Media…", Action::Export, primary(Key::M))
             .item("Export Captions…", Action::ExportCaptions, None, captions)
+            .item("Export Timeline…", Action::ExportTimeline, None, snap.active().is_some_and(|s| s.duration() > ve_time::Time::ZERO))
             .sep()
             .on("Settings…", Action::OpenSettings, primary(Key::Comma));
         out.push(b.menu("File"));
@@ -291,6 +294,7 @@ impl EditorUi {
             Action::LinkMedia => self.requests.extend(self.view.selected_asset.map(HostRequest::RelinkMedia)),
             Action::Export => self.show_export = true,
             Action::ExportCaptions => self.open_export_captions(),
+            Action::ExportTimeline => self.view.dialog = Some(crate::features::Dialog::ExportTimeline { format: 0 }),
             Action::Undo => {
                 (self.pending_marks, self.pending_band) = (None, None);
                 self.caption_text = None;

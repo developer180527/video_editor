@@ -169,6 +169,27 @@ impl MediaBackend for Ffmpeg {
         Ok(info)
     }
 
+    fn timecode(&self, media: &Resolved) -> Option<Time> {
+        let input = Input::open(media).ok()?;
+        let get = |d: *mut sys::AVDictionary, key: &CStr| {
+            let e = unsafe { sys::av_dict_get(d, key.as_ptr(), ptr::null(), 0) };
+            (!e.is_null()).then(|| unsafe { CStr::from_ptr((*e).value) }.to_string_lossy().into_owned())
+        };
+        let whole = unsafe { (*input.0).metadata };
+        let streams = input.streams().iter().map(|s| unsafe { &**s });
+        // On the file, on its picture, or on a timecode track of its own.
+        let text = get(whole, c"timecode").or_else(|| streams.clone().find_map(|s| get(s.metadata, c"timecode")));
+        let kind = |k| move |s: &&sys::AVStream| unsafe { (*s.codecpar).codec_type == k };
+        if let Some(text) = text {
+            let r = streams.clone().find(kind(sys::AVMediaType::AVMEDIA_TYPE_VIDEO)).map(|s| nominal_rate(s.avg_frame_rate, s.r_frame_rate)).filter(|r| r.num > 0 && r.den > 0)?;
+            return ve_time::Timecode::parse(&text, Rate::new(r.num as u32, r.den as u32));
+        }
+        // A field recorder's: samples since midnight.
+        let samples: i64 = get(whole, c"time_reference")?.trim().parse().ok()?;
+        let rate = streams.clone().find(kind(sys::AVMediaType::AVMEDIA_TYPE_AUDIO)).map(|s| unsafe { (*s.codecpar).sample_rate }).filter(|r| *r > 0)?;
+        (samples > 0).then(|| to_time(samples, sys::AVRational { num: 1, den: rate }))
+    }
+
     fn open_video(&self, media: &Resolved) -> Result<Box<dyn VideoDecoder>, MediaError> {
         Ok(Box::new(VideoDec::open(media, true)?))
     }

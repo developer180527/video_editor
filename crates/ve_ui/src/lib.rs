@@ -76,6 +76,9 @@ pub enum HostRequest {
     ExportAs { default_name: String, extension: String },
     /// Ask where to write a caption file; answer with [`EditorUi::write_captions`].
     ExportCaptions { default_name: String, extension: String },
+    /// Ask where to write the timeline for another editor; answer with
+    /// [`EditorUi::write_timeline`].
+    ExportTimeline { default_name: String, extension: String },
     /// Pick a file to be `asset`'s proxy; answer with [`EditorUi::attach_proxy`].
     AttachProxy(AssetId),
     /// Pick the file `asset` now lives at; answer with [`EditorUi::relink`].
@@ -377,6 +380,8 @@ pub struct EditorUi {
     pub(crate) caption_shown: Option<ClipId>,
     /// The track and format an open save dialog is for.
     pub(crate) caption_file: Option<(TrackId, ve_engine::CaptionFormat)>,
+    /// What the timeline file being chosen is to be.
+    pub(crate) timeline_file: Option<ve_engine::TimelineFormat>,
     /// Frames left in which the font menu, just opened, scrolls to the font
     /// in use (its list has no place yet in the first).
     pub(crate) font_reveal: u8,
@@ -517,6 +522,7 @@ impl EditorUi {
             caption_focus: false,
             caption_shown: None,
             caption_file: None,
+            timeline_file: None,
             font_reveal: 0,
             text_gesture: None,
             color_gesture: None,
@@ -856,7 +862,7 @@ impl EditorUi {
         self.export_preset = preset;
         self.export_captions = captions;
         let (cancel, go) = r.inner;
-        if cancel || r.cancelled || r.clicked_outside {
+        if cancel || r.cancelled {
             self.show_export = false;
         }
         if go || r.submitted {
@@ -1167,6 +1173,9 @@ impl EditorUi {
                 match e {
                     Event::Error(msg) => self.errors.push(msg),
                     Event::Note(msg) => self.notes.push(msg),
+                    // Nothing to know but that it is done: a word will do.
+                    Event::Report(r) if r.notes.is_empty() && !r.summary.contains("not found") => self.notes.push(r.summary),
+                    Event::Report(r) => self.view.dialog = Some(features::Dialog::Report(r)),
                     _ => {}
                 }
             }

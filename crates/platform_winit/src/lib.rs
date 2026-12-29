@@ -915,7 +915,7 @@ impl<A: ShellApp> Shell<A> {
     fn show_dialog(&mut self, d: FileDialog) {
         #[cfg(not(target_os = "ios"))]
         {
-            let media = ["mov", "mp4", "m4v", "mkv", "mxf", "avi", "webm", "mts", "wav", "aif", "aiff", "mp3", "m4a", "flac", "png", "jpg", "jpeg", "srt", "vtt"];
+            let media = ["mov", "mp4", "m4v", "mkv", "mxf", "avi", "webm", "mts", "wav", "aif", "aiff", "mp3", "m4a", "flac", "png", "jpg", "jpeg", "srt", "vtt", "otio", "fcpxml", "xml", "edl"];
             let paths: Vec<PathBuf> = match &d {
                 FileDialog::OpenMedia => {
                     rfd::FileDialog::new().set_title("Import Media").add_filter("Media", &media).pick_files().unwrap_or_default()
@@ -932,7 +932,7 @@ impl<A: ShellApp> Shell<A> {
                     .collect(),
                 FileDialog::SaveMedia { default_name, extension } => rfd::FileDialog::new()
                     .set_title("Export")
-                    .add_filter(if matches!(extension.as_str(), "srt" | "vtt") { "Captions" } else { "Movie" }, &[extension.as_str()])
+                    .add_filter(match extension.as_str() { "srt" | "vtt" => "Captions", "otio" | "fcpxml" | "xml" | "edl" => "Timeline", _ => "Movie" }, &[extension.as_str()])
                     .set_file_name(default_name)
                     .save_file()
                     .into_iter()

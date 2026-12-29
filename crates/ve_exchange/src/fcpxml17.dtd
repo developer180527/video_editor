@@ -1,0 +1,57 @@
+<!-- The parts of Apple's FCPXML 1.7 DTD that the writer uses: to check, in
+     tests, that what it writes is valid (elements in the order required). -->
+<!ENTITY % ao "lane CDATA #IMPLIED offset CDATA #IMPLIED">
+<!ENTITY % intrinsic "adjust-crop?, adjust-conform?, adjust-transform?, adjust-blend?, adjust-volume?">
+<!ENTITY % anchored "(title | ref-clip | asset-clip | spine)*, (marker)*">
+<!ELEMENT fcpxml (resources?, (library | event*))>
+<!ATTLIST fcpxml version CDATA #FIXED "1.7">
+<!ELEMENT resources (asset | effect | format | media)*>
+<!ELEMENT format EMPTY>
+<!ATTLIST format id ID #REQUIRED name CDATA #IMPLIED frameDuration CDATA #IMPLIED width CDATA #IMPLIED height CDATA #IMPLIED>
+<!ELEMENT asset EMPTY>
+<!ATTLIST asset id ID #REQUIRED name CDATA #IMPLIED src CDATA #REQUIRED start CDATA #IMPLIED duration CDATA #IMPLIED hasVideo CDATA #IMPLIED format IDREF #IMPLIED hasAudio CDATA #IMPLIED audioSources CDATA #IMPLIED audioChannels CDATA #IMPLIED audioRate CDATA #IMPLIED>
+<!ELEMENT effect EMPTY>
+<!ATTLIST effect id ID #REQUIRED name CDATA #IMPLIED uid CDATA #REQUIRED src CDATA #IMPLIED>
+<!ELEMENT media (sequence)?>
+<!ATTLIST media id ID #REQUIRED name CDATA #IMPLIED>
+<!ELEMENT library (event)*>
+<!ELEMENT event (project)*>
+<!ATTLIST event name CDATA #IMPLIED>
+<!ELEMENT project (sequence)>
+<!ATTLIST project name CDATA #IMPLIED>
+<!ELEMENT sequence (spine)>
+<!ATTLIST sequence format IDREF #REQUIRED duration CDATA #IMPLIED tcStart CDATA #IMPLIED tcFormat (DF | NDF) #IMPLIED>
+<!ELEMENT spine (title | ref-clip | asset-clip | gap | transition)*>
+<!ATTLIST spine %ao; name CDATA #IMPLIED format IDREF #IMPLIED>
+<!ELEMENT gap (%anchored;)>
+<!ATTLIST gap name CDATA #IMPLIED offset CDATA #IMPLIED start CDATA #IMPLIED duration CDATA #REQUIRED enabled (0 | 1) "1">
+<!ELEMENT asset-clip (timeMap?, %intrinsic;, %anchored;)>
+<!ATTLIST asset-clip ref IDREF #REQUIRED %ao; name CDATA #IMPLIED start CDATA #IMPLIED duration CDATA #IMPLIED enabled (0 | 1) "1" srcEnable (all | audio | video) "all">
+<!ELEMENT ref-clip (timeMap?, %intrinsic;, %anchored;)>
+<!ATTLIST ref-clip ref IDREF #REQUIRED %ao; name CDATA #IMPLIED start CDATA #IMPLIED duration CDATA #REQUIRED enabled (0 | 1) "1" srcEnable (all | audio | video) "all">
+<!ELEMENT title (text*, text-style-def*, adjust-transform?, adjust-blend?, %anchored;)>
+<!ATTLIST title ref IDREF #REQUIRED %ao; name CDATA #IMPLIED start CDATA #IMPLIED duration CDATA #REQUIRED enabled (0 | 1) "1">
+<!ELEMENT text (#PCDATA | text-style)*>
+<!ELEMENT text-style-def (text-style)>
+<!ATTLIST text-style-def id ID #REQUIRED>
+<!ELEMENT text-style (#PCDATA)>
+<!ATTLIST text-style ref IDREF #IMPLIED font CDATA #IMPLIED fontSize CDATA #IMPLIED fontColor CDATA #IMPLIED alignment (left | center | right | justified) #IMPLIED>
+<!ELEMENT transition (filter-video?, filter-audio?)>
+<!ATTLIST transition name CDATA #IMPLIED offset CDATA #IMPLIED duration CDATA #REQUIRED>
+<!ELEMENT filter-video EMPTY>
+<!ATTLIST filter-video ref IDREF #REQUIRED name CDATA #IMPLIED>
+<!ELEMENT filter-audio EMPTY>
+<!ATTLIST filter-audio ref IDREF #REQUIRED name CDATA #IMPLIED>
+<!ELEMENT timeMap (timept)*>
+<!ELEMENT timept EMPTY>
+<!ATTLIST timept time CDATA #REQUIRED value CDATA #REQUIRED interp (smooth2 | linear | smooth) "smooth2">
+<!ELEMENT adjust-crop EMPTY>
+<!ELEMENT adjust-conform EMPTY>
+<!ELEMENT adjust-volume EMPTY>
+<!ATTLIST adjust-volume amount CDATA "0dB">
+<!ELEMENT adjust-transform EMPTY>
+<!ATTLIST adjust-transform position CDATA "0 0" scale CDATA "1 1" rotation CDATA "0" anchor CDATA "0 0">
+<!ELEMENT adjust-blend EMPTY>
+<!ATTLIST adjust-blend amount CDATA "1.0">
+<!ELEMENT marker EMPTY>
+<!ATTLIST marker start CDATA #REQUIRED value CDATA #REQUIRED duration CDATA #IMPLIED note CDATA #IMPLIED>

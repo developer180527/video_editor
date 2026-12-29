@@ -277,6 +277,16 @@ room; what it covers is cut away in the same undo step, and the preview shows
 it. An edit that has a limit (a trim, a roll, a slip) goes as far as it can:
 `as_far_as` finds that by trying, so the rules stay in the commands alone.
 
+### D26. Exchange with other editors goes through one neutral edit
+`ve_exchange` is text in, text out: OpenTimelineIO, Final Cut Pro XML (1.7,
+which everything reads), Final Cut Pro 7 XML (which is Premiere's) and EDL are
+each read into and written from one plain `Cut`, which knows nothing of files
+or projects. `ve_engine::exchange` maps that to sequences and finds the media:
+where the file says, beside it, in the bin by name, else offline. Media times
+count from a file's first frame; its timecode is added and taken off at the
+edge, as each format counts. Nothing is dropped silently: what a format cannot
+say, or we cannot read, comes back as notes for the user.
+
 ## Phases
 
 | Phase | Done when (on desktop **and** iPad) |

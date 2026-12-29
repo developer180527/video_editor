@@ -247,6 +247,23 @@ impl Timecode {
     }
 }
 
+impl Timecode {
+    /// The time `text` stands for: "01:02:03:04", or "01:02:03;04" for
+    /// drop-frame (also `.` and `,`), as frames at `rate`.
+    pub fn parse(text: &str, rate: Rate) -> Option<Time> {
+        let drop = text.contains([';', '.', ',']) && rate.is_drop_frame_rate();
+        let parts: Vec<i64> = text.trim().split([':', ';', '.', ',']).map(|p| p.parse().ok().filter(|n| (0..1000).contains(n))).collect::<Option<_>>()?;
+        let [h, m, s, f] = parts[..] else { return None };
+        let fps = rate.nominal_fps() as i64;
+        if m > 59 || s > 59 || f >= fps {
+            return None;
+        }
+        let minutes = h * 60 + m;
+        let skipped = if drop { fps / 15 * (minutes - minutes / 10) } else { 0 };
+        Some(rate.frame_to_time((minutes * 60 + s) * fps + f - skipped))
+    }
+}
+
 impl fmt::Display for Timecode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let sep = if self.drop_frame { ';' } else { ':' };
@@ -338,5 +355,17 @@ mod tests {
         assert_eq!(tc(1800), "00:01:00;02"); // ;00 and ;01 are dropped
         assert_eq!(tc(17982), "00:10:00;00"); // tenth minute keeps them
         assert_eq!(tc(107_892), "01:00:00;00");
+    }
+
+    #[test]
+    fn timecode_reads_back() {
+        for (rate, drop) in [(Rate::FPS_24, false), (Rate::FPS_29_97, true), (Rate::FPS_29_97, false), (Rate::FPS_59_94, true), (Rate::FPS_25, false)] {
+            for f in (0..400_000).step_by(1799) {
+                let t = rate.frame_to_time(f);
+                assert_eq!(Timecode::parse(&Timecode::from_time(t, rate, drop).to_string(), rate), Some(t), "{f} at {rate:?}");
+            }
+        }
+        assert_eq!(Timecode::parse("00:01:60:00", Rate::FPS_24), None);
+        assert_eq!(Timecode::parse("nonsense", Rate::FPS_24), None);
     }
 }

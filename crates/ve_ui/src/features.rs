@@ -31,6 +31,11 @@ pub enum Dialog {
     Recover { delete: Option<usize> },
     /// Write a caption track to a file: which, and as what.
     ExportCaptions { track: TrackId, format: usize },
+    /// Write the sequence for another editor: as which of
+    /// `TimelineFormat::ALL`.
+    ExportTimeline { format: usize },
+    /// What to know about a timeline that came in or went out.
+    Report(ve_engine::Report),
 }
 
 /// Marker colours as they are drawn.
@@ -556,6 +561,62 @@ impl EditorUi {
         }
     }
 
+    fn export_timeline_dialog(&mut self, ui: &mut Ui, mut format: usize) {
+        use ve_engine::TimelineFormat;
+        let opts = ModalOptions { width: 440.0, ..Default::default() };
+        let r = ui.modal("export-timeline", "Export Timeline", &opts, |ui| {
+            ui.paragraph("The cut, for another editor to go on with. It refers to your media where it is; the files are not copied.");
+            ui.space(6.0);
+            ui.label_muted("Format");
+            ui.combo("Format", &mut format, &TimelineFormat::ALL.map(|f| f.label()));
+            ui.space(4.0);
+            let (size, faint) = (ui.theme.metrics.font_size, ui.theme.palette.text_muted);
+            ui.paragraph_with(TimelineFormat::ALL[format.min(TimelineFormat::ALL.len() - 1)].about(), size, faint, Align::Start);
+            ui.space(8.0);
+            buttons(ui)
+        });
+        self.view.dialog = Some(Dialog::ExportTimeline { format });
+        let (cancel, ok) = r.inner;
+        if ok || r.submitted {
+            self.view.dialog = None;
+            let f = TimelineFormat::ALL[format.min(TimelineFormat::ALL.len() - 1)];
+            self.timeline_file = Some(f);
+            let name = self.active_seq().map(|s| s.name.replace(['/', '\\', ':'], "-")).unwrap_or_default();
+            self.requests.push(crate::HostRequest::ExportTimeline { default_name: format!("{name}.{}", f.extension()), extension: f.extension().into() });
+        } else if cancel || r.cancelled {
+            self.view.dialog = None;
+        }
+    }
+
+    /// The host's answer to [`crate::HostRequest::ExportTimeline`].
+    pub fn write_timeline(&mut self, path: &std::path::Path) {
+        let Some(format) = self.timeline_file.take() else { return };
+        let mut p = path.to_path_buf();
+        if p.extension().is_none() {
+            p.set_extension(format.extension());
+        }
+        self.engine.export_timeline(MediaRef(format!("file:{}", p.display())), format);
+    }
+
+    fn report_dialog(&mut self, ui: &mut Ui, report: &ve_engine::Report) {
+        let opts = ModalOptions { width: 480.0, ..Default::default() };
+        let r = ui.modal("report", &report.title, &opts, |ui| {
+            ui.paragraph(&report.summary);
+            if !report.notes.is_empty() {
+                ui.space(8.0);
+                ui.label_muted("What is different there");
+                for n in &report.notes {
+                    ui.paragraph(&format!("• {n}"));
+                }
+            }
+            ui.space(10.0);
+            ui.button("OK").clicked
+        });
+        if r.inner || r.submitted || r.cancelled {
+            self.view.dialog = None;
+        }
+    }
+
     /// The open dialog, if any.
     pub(crate) fn dialogs(&mut self, ui: &mut Ui) {
         let Some(dialog) = self.view.dialog.clone() else { return };
@@ -563,6 +624,8 @@ impl EditorUi {
         match dialog {
             Dialog::Recover { delete } => self.recover_dialog(ui, delete),
             Dialog::ExportCaptions { track, format } => self.export_captions_dialog(ui, track, format),
+            Dialog::ExportTimeline { format } => self.export_timeline_dialog(ui, format),
+            Dialog::Report(r) => self.report_dialog(ui, &r),
             Dialog::Speed { clip, mut percent, mut reverse, mut ripple } => {
                 let dur = self.snap().find_clip(clip).map(|(_, _, c)| c.source_range.duration);
                 let r = ui.modal("speed", "Clip Speed / Duration", &opts, |ui| {
@@ -583,7 +646,7 @@ impl EditorUi {
                 if ok || r.submitted {
                     self.view.dialog = None;
                     self.apply_speed(clip, percent, reverse, ripple);
-                } else if cancel || r.cancelled || r.clicked_outside {
+                } else if cancel || r.cancelled {
                     self.view.dialog = None;
                 }
             }
@@ -615,7 +678,7 @@ impl EditorUi {
                 } else if ok || r.submitted {
                     self.view.dialog = None;
                     self.put_marker(id, Some(marker));
-                } else if cancel || r.cancelled || r.clicked_outside {
+                } else if cancel || r.cancelled {
                     self.view.dialog = None;
                 }
             }
@@ -630,7 +693,7 @@ impl EditorUi {
                 if ok || r.submitted {
                     self.view.dialog = None;
                     self.nest(if name.trim().is_empty() { "Nested Sequence" } else { name.trim() });
-                } else if cancel || r.cancelled || r.clicked_outside {
+                } else if cancel || r.cancelled {
                     self.view.dialog = None;
                 }
             }
@@ -649,7 +712,7 @@ impl EditorUi {
                 if (ok || r.submitted) && picked.iter().any(|p| *p) {
                     self.view.dialog = None;
                     self.apply_channels(clip, &picked);
-                } else if cancel || r.cancelled || r.clicked_outside {
+                } else if cancel || r.cancelled {
                     self.view.dialog = None;
                 }
             }

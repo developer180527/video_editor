@@ -1768,3 +1768,42 @@ fn timeline_zooms_scrolls_and_grows() {
     assert!(h.app.view.scroll_x > start + 50.0, "{start} → {}", h.app.view.scroll_x);
     assert!(h.app.next_frame_in().is_some(), "it goes on without the pointer moving");
 }
+
+/// Export Timeline: the format is chosen, the host asked where; what does not
+/// carry over is listed.
+#[test]
+fn timeline_export_dialog_and_report() {
+    let mut app = editor();
+    app.perform(&ve_ui::Action::ExportTimeline);
+    let mut ui = Ui::with_rasterizer(ve_ui::theme(), ve_ui::ui_font(FONT));
+    for _ in 0..3 {
+        frame(&mut ui, &mut app);
+    }
+    shot(&mut ui, &mut app, "timeline-export.png");
+    let mut click = |app: &mut EditorUi, x: f32, y: f32| {
+        ui.push(InputEvent::PointerMoved { pos: Vec2::new(x, y) });
+        frame(&mut ui, app);
+        for pressed in [true, false] {
+            ui.push(InputEvent::PointerButton { button: PointerButton::Primary, pressed });
+            frame(&mut ui, app);
+        }
+    };
+    // Nothing is there, inside the dialog: it stays.
+    click(&mut app, 900.0, 640.0);
+    assert!(app.view.dialog.is_some());
+    // OK.
+    click(&mut app, 1187.0, 662.0);
+    let asked = app.take_requests();
+    assert_eq!(asked, [ve_ui::HostRequest::ExportTimeline { default_name: "Sequence 01.xml".into(), extension: "xml".into() }]);
+    let to = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("look").join("Sequence 01.xml");
+    std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+    app.write_timeline(&to);
+    let since = Instant::now();
+    while !matches!(app.view.dialog, Some(ve_ui::Dialog::Report(_))) {
+        assert!(since.elapsed() < Duration::from_secs(5));
+        frame(&mut ui, &mut app);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(std::fs::read_to_string(&to).unwrap().contains("Tikal.mp4"));
+    render(&mut app, 2000, 1129, "timeline-report.png", |_| {});
+}

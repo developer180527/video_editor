@@ -24,6 +24,7 @@ mod lut;
 mod proxy;
 mod record;
 mod recovery;
+mod exchange;
 mod stabilize;
 mod track;
 mod viewer;
@@ -52,6 +53,9 @@ pub use export::{ExportCaptions, ExportPreset, ExportState};
 pub use jobs::{JobContext, JobId, JobInfo, JobKind, JobState, Jobs};
 pub use proxy::proxy_size;
 pub use recovery::Recoverable;
+pub use exchange::Report;
+/// The timeline formats of other editors.
+pub use ve_exchange::Format as TimelineFormat;
 pub use stabilize::{is_analyzed, Analysis};
 pub use track::{TrackEnd, TrackMethod, TrackRequest, Tracking};
 pub use ve_media::{Levels, Loudness, Meters, Stills, Thumb, PEAKS_PER_SECOND};
@@ -67,6 +71,8 @@ use ve_time::Time;
 
 #[derive(Debug, Error)]
 pub enum EngineError {
+    #[error("{0}")]
+    Timeline(String),
     #[error(transparent)]
     Command(#[from] CommandError),
     #[error(transparent)]
@@ -93,6 +99,8 @@ pub enum Event {
     Error(String),
     /// Something done that is worth a word.
     Note(String),
+    /// A timeline came in or went out: what to know about it.
+    Report(Report),
 }
 
 pub struct Engine {
@@ -573,6 +581,43 @@ impl Engine {
         Ok(())
     }
 
+    /// Bring in the edit in `picked`, made by another editor: its sequences
+    /// beside those there are, its media in the bin — found where it says,
+    /// beside it, or in the bin already; else offline, to be linked.
+    pub fn import_timeline(&mut self, picked: &str, format: TimelineFormat) -> Result<(), EngineError> {
+        use std::io::Read;
+        let storage = &self.platform.storage;
+        let file = storage.make_ref(picked)?;
+        let name = storage.display_name(&file);
+        let mut bytes = Vec::new();
+        storage.open_read(&file)?.take(exchange::MAX_BYTES + 1).read_to_end(&mut bytes).map_err(StorageError::from)?;
+        if bytes.len() as u64 > exchange::MAX_BYTES {
+            return Err(EngineError::Timeline(format!("{name} is too large to be a timeline.")));
+        }
+        // An EDL counts in frames of the edit it is for.
+        let rate = self.project.active().map_or(ve_time::Rate::FPS_24, |s| s.format.rate);
+        let (cut, mut notes) = ve_exchange::read(&captions::decode(&bytes), format, rate).map_err(|e| EngineError::Timeline(format!("{name}: {e}")))?;
+        if format == TimelineFormat::Edl {
+            notes.add(format!("An EDL does not say its frame rate: it was read at this sequence's, {:.2}.", rate.as_f64()));
+        }
+        let folder = storage.resolve(&file)?.path.and_then(|p| p.parent().map(|p| p.to_path_buf()));
+        let (cmd, report) = exchange::bring_in(&cut, &mut notes, &self.project, &self.platform, &self.plugins, folder.as_deref());
+        self.execute(cmd)?;
+        self.events.push(Event::Report(report));
+        Ok(())
+    }
+
+    /// Write the active sequence to `to` for another editor.
+    pub fn export_timeline(&mut self, to: &MediaRef, format: TimelineFormat) -> Result<(), EngineError> {
+        let (cut, mut notes) = exchange::cut_of(&self.project, &self.platform).ok_or(CommandError::NotFound("sequence"))?;
+        let (text, more) = ve_exchange::write(&cut, format);
+        more.0.into_iter().for_each(|n| notes.add(n));
+        self.platform.storage.write_atomic(to, text.as_bytes())?;
+        let name = self.platform.storage.display_name(to);
+        self.events.push(Event::Report(exchange::exported(format, &name, notes)));
+        Ok(())
+    }
+
     /// Import a file by what it is: captions, a font, a colour table, or
     /// media for the bin.
     pub fn import_any(&mut self, picked: &str) -> Result<(), EngineError> {
@@ -582,6 +627,9 @@ impl Engine {
         }
         if ext == "cube" {
             return self.add_lut(picked).map(drop);
+        }
+        if let Some(format) = TimelineFormat::of_file(picked) {
+            return self.import_timeline(picked, format);
         }
         match CaptionFormat::of_file(picked) {
             Some(_) => self.import_captions(picked).map(drop),
@@ -621,8 +669,24 @@ impl Engine {
     pub fn relink(&mut self, asset: AssetId, picked: &str) -> Result<(), EngineError> {
         let storage = &self.platform.storage;
         let media = storage.make_ref(picked)?;
-        let info = self.platform.media.probe(&storage.resolve(&media)?)?;
-        self.execute(Command::SetAssetMedia { asset, media, info: Some(info) })?;
+        let found = storage.resolve(&media)?;
+        let info = self.platform.media.probe(&found)?;
+        let mut commands = vec![Command::SetAssetMedia { asset, media, info: Some(info) }];
+        // Others that are missing, and are beside it: moved together.
+        if let Some(dir) = found.path.as_ref().and_then(|p| p.parent()) {
+            for a in self.project.assets.values().filter(|a| a.id != asset && storage.resolve(&a.media).is_err()) {
+                let there = storage.make_ref(&dir.join(storage.display_name(&a.media)).to_string_lossy());
+                let known = there.ok().and_then(|r| Some((self.platform.media.probe(&storage.resolve(&r).ok()?).ok()?, r)));
+                if let Some((info, media)) = known {
+                    commands.push(Command::SetAssetMedia { asset: a.id, media, info: Some(info) });
+                }
+            }
+        }
+        let more = commands.len() - 1;
+        self.execute(Command::Batch { label: "Relink Media".into(), commands })?;
+        if more > 0 {
+            self.events.push(Event::Note(format!("{more} more missing file{} in the same folder {} linked too.", if more == 1 { "" } else { "s" }, if more == 1 { "was" } else { "were" })));
+        }
         Ok(())
     }
 
