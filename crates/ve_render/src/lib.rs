@@ -17,6 +17,8 @@ pub mod scopes;
 pub use captions::caption_params;
 pub use compositor::{display_color_to_working, quad, turn_uv, yuv_levels, Blend, Compositor, EffectPipelines, LayerSource, NestedLayers, Readback, RenderTransition, DEEP_FORMAT, GpuEffect, GpuMask, Table, lut_matrices, Motion, RenderLayer, TextureImporter, WorkingSpace, DISPLAY_FORMAT, WORKING_FORMAT};
 
+mod steady;
+
 use std::sync::Arc;
 use ve_model::*;
 use ve_time::{Time, TimeRange};
@@ -119,6 +121,37 @@ impl Layer {
         }
     }
 
+    /// Its motion with its picture stabilized, which shows the frame at `t`
+    /// of its media; and what of the picture may then show, when that is not
+    /// what Motion's crop says: a corner after another, in its own pixels.
+    pub fn steadied(&self, project: &Project, seq: (u32, u32), src: (u32, u32), t: Time) -> (Motion, Option<[[f32; 2]; 4]>) {
+        let m = self.motion(seq, src);
+        let Some(fix) = steady::fix(&self.effects, project, t) else { return (m, None) };
+        let on = steady::onto(&m, &fix.moved);
+        if !fix.framed {
+            return (on, None);
+        }
+        // Its frame stays where it was, the picture moving behind it.
+        let (w, h) = (src.0 as f64, src.1 as f64);
+        let [l, t, r, b] = m.crop.map(|c| c as f64 / 100.0);
+        let (x0, y0, x1, y1) = (l * w, t * h, (1.0 - r) * w, (1.0 - b) * h);
+        let on = Motion { crop: [0.0; 4], ..on };
+        // (Nothing to keep to when it fills the sequence's.)
+        let k = m.scale as f64 / 100.0;
+        let place = Moved::about([0.0; 2], m.rotation as f64, k, [0.0; 2]);
+        let covers = k > 0.0
+            && [[0, 0], [seq.0, 0], [0, seq.1], [seq.0, seq.1]].iter().all(|c| {
+                let p = place.back().point([c[0] as f64 - m.position[0] as f64, c[1] as f64 - m.position[1] as f64]);
+                let (x, y) = (p[0] + m.anchor[0] as f64, p[1] + m.anchor[1] as f64);
+                x >= x0 - 0.01 && x <= x1 + 0.01 && y >= y0 - 0.01 && y <= y1 + 0.01
+            });
+        if covers {
+            return (on, None);
+        }
+        let back = fix.moved.back();
+        (on, Some([[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(|p| back.point(p).map(|v| v as f32))))
+    }
+
     /// Opacity (`ve.opacity`) as 0..1, and its blend mode.
     pub fn opacity(&self) -> (f32, Blend) {
         let o = self.intrinsic("ve.opacity");
@@ -134,10 +167,16 @@ impl Layer {
     }
 }
 
-/// Where Motion puts `clip`'s picture (`src` big) in its sequence (`seq` big)
-/// at `t` into the clip.
-pub fn motion_at(clip: &Arc<Clip>, t: Time, seq: (u32, u32), src: (u32, u32)) -> Motion {
-    layer(&Track::new(TrackKind::Video, ""), clip, clip.timeline_start + t).motion(seq, src)
+/// Where Motion, and stabilizing, put `clip`'s picture (`src` big) in its
+/// sequence (`seq` big) at `t` into the clip.
+pub fn motion_at(project: &Project, clip: &Arc<Clip>, t: Time, seq: (u32, u32), src: (u32, u32)) -> Motion {
+    let l = layer(&Track::new(TrackKind::Video, ""), clip, clip.timeline_start + t);
+    l.steadied(project, seq, src, l.source_time).0
+}
+
+/// How much larger stabilizing shows `clip`, to hide its edges.
+pub fn steady_zoom(project: &Project, clip: &Arc<Clip>) -> Option<f64> {
+    steady::zoom(&layer(&Track::new(TrackKind::Video, ""), clip, clip.timeline_start).effects, project)
 }
 
 /// What the sequence shows at `t`: its video tracks, bottom to top, then

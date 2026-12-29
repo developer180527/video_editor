@@ -48,6 +48,7 @@ use ve_time::{Rate, Time, Timecode};
 pub use dock::Tab;
 pub use features::Dialog;
 pub use masks::MaskFocus;
+pub use project::add_effect;
 pub use menu::{Action, Entry, Menu, MenuItem};
 pub use timeline::Hit;
 pub use ui_font::ui_font;
@@ -1247,7 +1248,7 @@ impl EditorUi {
         // A job (or a mask's tracking) running: a progress bar's worth of looks, four a second.
         // Queued, paused or held jobs change only when told to (the queue
         // wakes the UI then), so they cost nothing.
-        let jobs = (self.engine.jobs().running() || self.engine.tracking().is_some()).then_some(0.25);
+        let jobs = (self.engine.jobs().running() || self.engine.tracking().is_some() || !self.engine.analyses().is_empty()).then_some(0.25);
         // While playing, everything else (meters, late frames) rides along
         // with the picture's frames rather than adding its own.
         playing.or(steady).or(jobs)

@@ -260,6 +260,16 @@ or a render of what an adjustment layer or nested clip shows. The result is
 one ordinary edit of the mask's parameters (D22), made against the project as
 it is when tracking ends. It is not a job in the queue: the user waits for it.
 
+### D24. Stabilizing: measure once, correct in Motion
+`ve_media::Camera` follows the whole picture (D23's tracker, one shape as big
+as the frame); `ve_engine::Analysis` runs it in the background and keeps the
+result in the project as a `CameraPath`, by media time, as LUTs are kept. The
+Stabilizer effect holds only settings and the path's key. `ve_render::steady`
+works out the smoothed path and the zoom that hides the edges when a frame is
+drawn, for the whole path rather than the clip, so cuts and trims show no
+jump. The correction is folded into the layer's Motion: no pass of its own,
+one resampling, and masks and tracking stay in the picture's own pixels.
+
 ## Phases
 
 | Phase | Done when (on desktop **and** iPad) |

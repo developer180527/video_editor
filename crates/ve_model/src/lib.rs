@@ -18,7 +18,9 @@ mod caption;
 mod ids;
 mod lut;
 mod mask;
+mod motion;
 mod param;
+mod text;
 mod timing;
 mod validate;
 
@@ -26,6 +28,7 @@ pub use caption::*;
 pub use ids::*;
 pub use lut::Lut;
 pub use mask::*;
+pub use motion::{CameraPath, Moved};
 pub use param::*;
 pub use timing::*;
 pub use validate::{validate, ModelError};
@@ -44,7 +47,8 @@ use ve_time::{Rate, Time, TimeRange};
 /// 5: fonts for captions. (A schema-4 file reads as is.)
 /// 6: colour tables (LUTs). (A schema-5 file reads as is.)
 /// 7: masks on effects. (A schema-6 file reads as is.)
-pub const SCHEMA_VERSION: u32 = 7;
+/// 8: camera paths, for stabilizing. (A schema-7 file reads as is.)
+pub const SCHEMA_VERSION: u32 = 8;
 
 /// A read-only view of the document, shared across threads.
 pub type Snapshot = Arc<Project>;
@@ -60,6 +64,10 @@ pub struct Project {
     /// The colour tables its LUT effects use, by [`Lut::key`].
     #[serde(default, skip_serializing_if = "OrdMap::is_empty")]
     pub luts: OrdMap<String, Arc<Lut>>,
+    /// How the camera moved in the clips that are stabilized, by
+    /// [`CameraPath::key`].
+    #[serde(default, skip_serializing_if = "OrdMap::is_empty")]
+    pub paths: OrdMap<String, Arc<CameraPath>>,
 }
 
 impl Project {
@@ -71,6 +79,7 @@ impl Project {
             sequences: OrdMap::new(),
             active_sequence: None,
             luts: OrdMap::new(),
+            paths: OrdMap::new(),
         }
     }
 

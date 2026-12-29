@@ -18,6 +18,7 @@
 
 use std::collections::VecDeque;
 
+use ve_model::Moved;
 use ve_ports::{PixelFormat, Resolved, VideoDecoder, VideoFrame};
 use ve_time::Time;
 
@@ -112,49 +113,6 @@ fn shrunk<'a>(w: usize, h: usize, s: usize, row: impl Fn(usize) -> &'a [u8], get
     Luma { w: nw, h: nh, px }
 }
 
-/// How something moved: turned and scaled about the origin, then shifted.
-/// (x, y) goes to (ax − by + tx, bx + ay + ty).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Moved {
-    pub a: f64,
-    pub b: f64,
-    pub tx: f64,
-    pub ty: f64,
-}
-
-impl Moved {
-    pub const NOT: Moved = Moved { a: 1.0, b: 0.0, tx: 0.0, ty: 0.0 };
-
-    fn by(d: [f64; 2]) -> Moved {
-        Moved { tx: d[0], ty: d[1], ..Moved::NOT }
-    }
-
-    pub fn point(&self, p: [f64; 2]) -> [f64; 2] {
-        [self.a * p[0] - self.b * p[1] + self.tx, self.b * p[0] + self.a * p[1] + self.ty]
-    }
-
-    pub fn scale(&self) -> f64 {
-        self.a.hypot(self.b)
-    }
-
-    /// Degrees, clockwise as seen.
-    pub fn rotation(&self) -> f64 {
-        self.b.atan2(self.a).to_degrees()
-    }
-
-    /// This after `first`.
-    fn after(&self, first: &Moved) -> Moved {
-        let t = self.point([first.tx, first.ty]);
-        Moved { a: self.a * first.a - self.b * first.b, b: self.b * first.a + self.a * first.b, tx: t[0], ty: t[1] }
-    }
-
-    fn back(&self) -> Moved {
-        let n = (self.a * self.a + self.b * self.b).max(1e-12);
-        let (a, b) = (self.a / n, -self.b / n);
-        Moved { a, b, tx: -(a * self.tx - b * self.ty), ty: -(b * self.tx + a * self.ty) }
-    }
-}
-
 /// A frame at one size and ever smaller, and where the shape is in it.
 struct Seen {
     levels: Vec<Luma>,
@@ -202,6 +160,10 @@ pub struct Tracker {
     /// The frame before, when that is not the anchor.
     last: Option<Seen>,
     speed: [f64; 2],
+    /// How many details are followed, and how far one may be from the rest
+    /// for each pixel of the shape's size: things are not flat.
+    most: usize,
+    give: f64,
 }
 
 impl Tracker {
@@ -213,7 +175,7 @@ impl Tracker {
         let shape: Vec<[f64; 2]> = shape.iter().map(|p| p.map(|v| v as f64)).collect();
         let (lo, hi) = bounds(&shape)?;
         let size = (hi[0] - lo[0]).max(hi[1] - lo[1]);
-        let mut t = Tracker { unit, shape, size, anchor: Seen::new(first), details: Vec::new(), last: None, speed: [0.0; 2] };
+        let mut t = Tracker { unit, shape, size, anchor: Seen::new(first), details: Vec::new(), last: None, speed: [0.0; 2], most: DETAILS, give: 0.01 };
         t.details = t.details_of(&t.anchor);
         (t.details.len() >= FEWEST).then_some(t)
     }
@@ -354,13 +316,13 @@ impl Tracker {
             }
         }
         picks.sort_by(|a, b| b.0.total_cmp(&a.0));
-        let apart = ((cw * ch) as f32 / DETAILS as f32).sqrt().max(3.0) * 0.7;
+        let apart = ((cw * ch) as f32 / self.most as f32).sqrt().max(3.0) * 0.7;
         let mut out: Vec<[f32; 2]> = Vec::new();
         for (_, i) in picks {
             let p = [(x0 + i % cw) as f32, (y0 + i / cw) as f32];
             if out.iter().all(|q| (q[0] - p[0]).hypot(q[1] - p[1]) >= apart) && inside(&outline, p[0] as f64, p[1] as f64) {
                 out.push(p);
-                if out.len() == DETAILS {
+                if out.len() == self.most {
                     break;
                 }
             }
@@ -446,9 +408,8 @@ impl Tracker {
             })
             .collect();
         let need = ((details.len() as f64 * least).ceil() as usize).max(FEWEST);
-        // Things are not flat: a little more leeway the larger they are.
         let unit = self.unit[0].max(self.unit[1]);
-        let slack = 1.5 * unit + 0.01 * self.size * from.moved.scale();
+        let slack = 1.5 * unit + self.give * self.size * from.moved.scale();
         let m = agree(&pairs, slack, need)?;
         let share = pairs.iter().filter(|p| miss(&m, p) <= slack).count() as f64 / details.len() as f64;
         Some((m.after(&from.moved), share))
@@ -525,6 +486,61 @@ impl Tracker {
             q = ql.map(|v| (v + 0.5) * k - 0.5);
         }
         (like >= 0.7 && to.levels[0].has(q[0], q[1])).then_some(q)
+    }
+}
+
+/// Follows the camera: how the whole picture moves, whatever moves in it.
+/// Give it each frame in turn, all the same size.
+pub struct Camera {
+    t: Tracker,
+    /// Frames whose motion could not be told: a cut, a blur, a blank wall.
+    pub blind: usize,
+}
+
+impl Camera {
+    /// `unit`: picture pixels per pixel of `first`, across and down.
+    pub fn new(first: Luma, unit: [f64; 2]) -> Camera {
+        let (w, h) = (first.w as f64 * unit[0], first.h as f64 * unit[1]);
+        let shape = vec![[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]];
+        let mut t = Tracker { unit, shape, size: w.max(h), anchor: Seen::new(first), details: Vec::new(), last: None, speed: [0.0; 2], most: 160, give: 0.001 };
+        t.details = t.details_of(&t.anchor);
+        Camera { t, blind: 0 }
+    }
+
+    /// How the picture has moved from the first frame to this, the next.
+    /// Where that cannot be told it is taken not to have moved.
+    pub fn next(&mut self, frame: Luma) -> Moved {
+        let t = &mut self.t;
+        let mut now = Seen::new(frame);
+        let last = t.last.as_ref().unwrap_or(&t.anchor);
+        let was = last.moved;
+        let shifted = Moved::by(t.search(last, &now, [0.0; 2])).after(&was);
+        let best = |t: &Tracker, from: &Seen, details: &[[f32; 2]], least: f64| {
+            let (a, b) = (t.agreed(from, details, &now, shifted, least), t.agreed(from, details, &now, was, least));
+            if b.map_or(0.0, |f| f.1) > a.map_or(0.0, |f| f.1) { b } else { a }
+        };
+        let mut found = best(t, &t.anchor, &t.details, 0.5);
+        if found.is_none() {
+            if let Some(last) = t.last.take() {
+                t.details = t.details_of(&last);
+                t.anchor = last;
+            }
+            found = best(t, &t.anchor, &t.details, 0.25);
+        }
+        match found {
+            Some((m, _)) => {
+                now.moved = m;
+                t.last = Some(now);
+                m
+            }
+            None => {
+                self.blind += 1;
+                now.moved = was;
+                t.details = t.details_of(&now);
+                t.anchor = now;
+                was
+            }
+        }
     }
 }
 
@@ -786,6 +802,39 @@ mod tests {
             assert!((m.rotation() - truth.rotation()).abs() < 0.2, "frame {i}: {}° for {}°", m.rotation(), truth.rotation());
             assert!((m.scale() / truth.scale() - 1.0).abs() < 0.005, "frame {i}: ×{} for ×{}", m.scale(), truth.scale());
         }
+    }
+
+    /// A hand-held shot of a scene with something large going through it, a
+    /// cut, and then a blank wall.
+    #[test]
+    fn the_camera_is_followed_whatever_moves() {
+        let scene = |cam: Moved, i: f64| {
+            let undo = cam.back();
+            let px = (0..W * H).map(|k| {
+                let p = [((k % W) as f64 + 0.5) * UNIT[0], ((k / W) as f64 + 0.5) * UNIT[1]];
+                let o = undo.point(p);
+                let v = if (o[0] - 300.0 - i * 30.0).hypot(o[1] - 450.0) < 200.0 { noise(1, (o[0] - i * 30.0) / 25.0, o[1] / 25.0) } else { noise(4, o[0] / 40.0, o[1] / 40.0) };
+                (40.0 + 150.0 * v + noise(5, k as f64 * 1.7, i * 7.3) * 6.0) as u8
+            });
+            Luma { w: W, h: H, px: px.collect() }
+        };
+        let middle = [960.0, 405.0];
+        let at = |i: f64| Moved::about(middle, 1.5 * (i / 2.3).sin(), 1.0 + 0.03 * (i / 5.0).sin(), [i * 6.0 + 25.0 * i.sin(), 20.0 * (i * 1.3).sin()]);
+        let mut c = Camera::new(scene(at(0.0), 0.0), UNIT);
+        for i in 1..=40 {
+            let i = i as f64;
+            let truth = at(i).after(&at(0.0).back());
+            let m = c.next(scene(at(i), i));
+            for p in [middle, [100.0, 100.0], [1800.0, 700.0]] {
+                let (a, b) = (m.point(p), truth.point(p));
+                assert!((a[0] - b[0]).hypot(a[1] - b[1]) < 1.0, "frame {i}: {a:?}, wanted {b:?}");
+            }
+        }
+        assert_eq!(c.blind, 0);
+        let was = c.next(scene(at(41.0), 41.0));
+        assert_eq!(c.next(Luma { w: W, h: H, px: vec![90; W * H] }), was);
+        assert_eq!(c.next(shot(Moved::NOT, 0.0, 1.0, 0.0)), was);
+        assert_eq!(c.blind, 2);
     }
 
     /// Partly covered, it is still followed; covered, it is lost, and does

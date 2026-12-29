@@ -78,11 +78,49 @@ pub struct Tracking {
     /// The clip as it was then: it must not have been slipped or retimed by
     /// the time it is done.
     clip: Arc<Clip>,
+    going: Going,
+    found: Mutex<Option<Found>>,
+}
+
+/// How far some work on a thread of its own is, and the way to end it.
+pub(crate) struct Going {
     total: u64,
     done: AtomicU64,
     stop: AtomicBool,
-    found: Mutex<Option<Found>>,
     over: (Mutex<bool>, Condvar),
+}
+
+impl Going {
+    pub fn new(total: usize) -> Going {
+        Going { total: total as u64, done: AtomicU64::new(0), stop: AtomicBool::new(false), over: Default::default() }
+    }
+
+    pub fn progress(&self) -> f32 {
+        self.done.load(Ordering::Relaxed) as f32 / self.total.max(1) as f32
+    }
+
+    pub fn step(&self) {
+        self.done.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
+    pub fn is_over(&self) {
+        *self.over.0.lock().unwrap() = true;
+        self.over.1.notify_all();
+    }
+
+    pub fn wait_over(&self, until: std::time::Instant) -> bool {
+        let g = self.over.0.lock().unwrap();
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        !self.over.1.wait_timeout_while(g, left, |over| !*over).unwrap().1.timed_out()
+    }
 }
 
 /// How long to wait for one picture.
@@ -90,20 +128,18 @@ const FRAME_TIMEOUT: Duration = Duration::from_secs(20);
 
 impl Tracking {
     pub fn progress(&self) -> f32 {
-        self.done.load(Ordering::Relaxed) as f32 / self.total.max(1) as f32
+        self.going.progress()
     }
 
     /// End it here; what it found is kept.
     pub fn stop(&self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.going.stop();
     }
 
     /// Wait until its thread has let go of decoders and GPU. False if it had
     /// not by `until`.
     pub(crate) fn wait_over(&self, until: std::time::Instant) -> bool {
-        let g = self.over.0.lock().unwrap();
-        let left = until.saturating_duration_since(std::time::Instant::now());
-        !self.over.1.wait_timeout_while(g, left, |over| !*over).unwrap().1.timed_out()
+        self.going.wait_over(until)
     }
 
     /// Start following; `done` is called when it is over.
@@ -146,11 +182,8 @@ impl Tracking {
         }
         let me = Arc::new(Tracking {
             clip: clip.clone(),
-            total: times.len() as u64 - 1,
-            done: AtomicU64::new(0),
-            stop: AtomicBool::new(false),
+            going: Going::new(times.len() - 1),
             found: Mutex::new(None),
-            over: Default::default(),
             request,
         });
         let (t, project) = (me.clone(), project.clone());
@@ -163,7 +196,7 @@ impl Tracking {
                 // (A panic — a codec's, a GPU error — must end it too.)
                 let end = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let (seq, ti, clip) = project.find_clip(t.request.clip).expect("found above");
-                    match Pictures::open(&project, seq, ti, clip, plugins, &platform, gpu, from.size[0].max(from.size[1])) {
+                    match Pictures::open(&project, seq, ti, clip, plugins, &platform, gpu, PICTURE, from.size[0].max(from.size[1])) {
                         Ok(mut p) => t.follow(&mut p, &mask, from, &times, start, &mut places),
                         Err(e) => TrackEnd::Failed(e),
                     }
@@ -171,8 +204,7 @@ impl Tracking {
                     .unwrap_or_else(|_| TrackEnd::Failed("tracking failed unexpectedly".into()));
                 drop(awake);
                 *t.found.lock().unwrap() = Some(Found { places, end });
-                *t.over.0.lock().unwrap() = true;
-                t.over.1.notify_all();
+                t.going.is_over();
                 done(t);
             })
             .map_err(|e| e.to_string())?;
@@ -192,7 +224,7 @@ impl Tracking {
         places.push((times[0] - start, from));
         let mut rotation = from.rotation;
         for t in &times[1..] {
-            if self.stop.load(Ordering::Relaxed) {
+            if self.going.stopped() {
                 return TrackEnd::Stopped;
             }
             let frame = match read(*t) {
@@ -212,7 +244,7 @@ impl Tracking {
                 at.size = from.size.map(|v| v * m.scale());
             }
             places.push((*t - start, at));
-            self.done.fetch_add(1, Ordering::Relaxed);
+            self.going.step();
         }
         TrackEnd::Done
     }
@@ -277,12 +309,12 @@ impl Tracking {
 
 /// The pictures a mask lies on, by sequence time, and what one of their
 /// pixels is in the picture's own.
-enum Pictures {
+pub(crate) enum Pictures {
     File { reader: Box<LumaReader>, clip: Arc<Clip>, unit: [f64; 2] },
     Rendered(Box<Rendered>),
 }
 
-struct Rendered {
+pub(crate) struct Rendered {
     /// Its active sequence is what is rendered.
     project: Project,
     plugins: Arc<Registry>,
@@ -295,17 +327,19 @@ struct Rendered {
     size: (u32, u32),
 }
 
-/// Pictures are followed no longer than this, and the mask no longer than
+/// Pictures are looked at no longer than this, and the mask no longer than
 /// that: finer shows nothing more, only slower.
 const PICTURE: f64 = 1920.0;
 const MASK: f64 = 320.0;
 
 impl Pictures {
     #[allow(clippy::too_many_arguments)]
-    fn open(project: &Project, seq: &Sequence, track: usize, clip: &Arc<Clip>, plugins: Arc<Registry>, platform: &Platform, gpu: Option<JobContext>, mask: f64) -> Result<Pictures, String> {
+    /// `longest`: pictures are looked at no longer than this; `mask`: how
+    /// long what is followed in them is.
+    pub fn open(project: &Project, seq: &Sequence, track: usize, clip: &Arc<Clip>, plugins: Arc<Registry>, platform: &Platform, gpu: Option<JobContext>, longest: f64, mask: f64) -> Result<Pictures, String> {
         let shrink = |long: f64, mask: f64| {
             let mut s = 1;
-            while (long / s as f64 > PICTURE || mask / s as f64 > MASK) && s < 32 {
+            while (long / s as f64 > longest || mask / s as f64 > MASK) && s < 32 {
                 s *= 2;
             }
             s
@@ -360,6 +394,16 @@ impl Pictures {
             }
             Pictures::Rendered(r) => {
                 let t = r.nested.as_ref().map_or(t, |c| c.source_time(t));
+                self.at_source(t, back)
+            }
+        }
+    }
+
+    /// The picture at `t` of the clip's own media.
+    pub fn at_source(&mut self, t: Time, back: bool) -> Result<(Luma, [f64; 2]), String> {
+        match self {
+            Pictures::File { reader, unit, .. } => Ok((reader.at(t, back)?, *unit)),
+            Pictures::Rendered(r) => {
                 let seq = r.project.active().ok_or("nothing to show")?;
                 let plan = ve_render::evaluate(seq, t, r.quality);
                 let f = crate::frame::resolve(&r.project, plan, &r.plugins, &r.pool, Some(FRAME_TIMEOUT));

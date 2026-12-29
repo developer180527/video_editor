@@ -39,20 +39,23 @@ struct Header {
     schema_version: u32,
 }
 
-/// The keys of the colour tables `p`'s clips use.
-fn luts_used(p: &Project) -> std::collections::HashSet<&str> {
+/// The keys `p`'s clips have under `param`: the colour tables ("lut") and
+/// camera paths ("path") they use.
+fn used<'a>(p: &'a Project, param: &str) -> std::collections::HashSet<&'a str> {
     let clips = p.sequences.values().flat_map(|s| s.tracks.iter()).flat_map(|t| t.clips.iter());
-    clips.flat_map(|c| c.effects.iter()).filter_map(|e| match e.params.get("lut") {
+    clips.flat_map(|c| c.effects.iter()).filter_map(|e| match e.params.get(param) {
         Some(ve_model::Param::Constant(ve_model::Value::Text(k))) => Some(k.as_str()),
         _ => None,
     }).collect()
 }
 
-/// Write `p`, without the colour tables that were only tried.
+/// Write `p`, without the colour tables that were only tried, and the camera
+/// paths of clips no longer stabilized.
 pub fn write(p: &Project, w: &mut dyn Write) -> Result<(), ProjectFileError> {
-    let used = luts_used(p);
+    let (luts, paths) = (used(p, "lut"), used(p, "path"));
     let mut kept = p.clone();
-    kept.luts = p.luts.iter().filter(|(k, _)| used.contains(k.as_str())).map(|(k, l)| (k.clone(), l.clone())).collect();
+    kept.luts = p.luts.iter().filter(|(k, _)| luts.contains(k.as_str())).map(|(k, l)| (k.clone(), l.clone())).collect();
+    kept.paths = p.paths.iter().filter(|(k, _)| paths.contains(k.as_str())).map(|(k, l)| (k.clone(), l.clone())).collect();
     let p = &kept;
     let out = Out { format: FILE_FORMAT, schema_version: SCHEMA_VERSION, project: p };
     serde_json::to_writer_pretty(&mut *w, &out).map_err(|e| ProjectFileError::Damaged(e.to_string()))?;

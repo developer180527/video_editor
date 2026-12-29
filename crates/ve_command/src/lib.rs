@@ -100,6 +100,8 @@ pub enum Command {
     SetCaptionSettings { sequence: SequenceId, track: TrackId, settings: Arc<CaptionSettings> },
     /// Keep a colour table in the project under its key, or drop it.
     SetLut { key: String, lut: Option<Arc<Lut>> },
+    /// Keep how a camera moved, under its [`CameraPath::key`], or drop it.
+    SetPath { key: String, path: Option<Arc<CameraPath>> },
     /// Several commands as one undo step, all or nothing.
     Batch { label: String, commands: Vec<Command> },
 }
@@ -146,6 +148,7 @@ impl Command {
             Command::SetTrackLayout { .. } => "Change Track Channels".into(),
             Command::SetCaptionSettings { .. } => "Change Caption Style".into(),
             Command::SetLut { .. } => "Change LUT".into(),
+            Command::SetPath { .. } => "Stabilize".into(),
             Command::Batch { label, .. } => label.clone(),
         }
     }
@@ -378,6 +381,13 @@ impl Command {
                     None => p.luts.remove(key),
                 };
                 SetLut { key: key.clone(), lut: old }
+            }
+            SetPath { key, path } => {
+                let old = match path {
+                    Some(l) => p.paths.insert(key.clone(), l.clone()),
+                    None => p.paths.remove(key),
+                };
+                SetPath { key: key.clone(), path: old }
             }
             Batch { label, commands } => {
                 // Applied in order on a scratch copy; `p` changes only if all succeed.

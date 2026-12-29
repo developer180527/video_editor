@@ -24,6 +24,7 @@ mod lut;
 mod proxy;
 mod record;
 mod recovery;
+mod stabilize;
 mod track;
 mod viewer;
 
@@ -51,6 +52,7 @@ pub use export::{ExportCaptions, ExportPreset, ExportState};
 pub use jobs::{JobContext, JobId, JobInfo, JobKind, JobState, Jobs};
 pub use proxy::proxy_size;
 pub use recovery::Recoverable;
+pub use stabilize::{is_analyzed, Analysis};
 pub use track::{TrackEnd, TrackMethod, TrackRequest, Tracking};
 pub use ve_media::{Levels, Loudness, Meters, Stills, Thumb, PEAKS_PER_SECOND};
 

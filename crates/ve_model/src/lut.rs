@@ -35,17 +35,9 @@ impl Lut {
 
     /// What it is, whatever it is called: equal tables have equal keys.
     pub fn key(&self) -> String {
-        // FNV-1a, twice over from different starts: 128 bits.
-        let mut h = [0xcbf2_9ce4_8422_2325u64, 0x6c62_272e_07bb_0142];
-        let mut add = |b: u8| {
-            for h in &mut h {
-                *h = (*h ^ b as u64).wrapping_mul(0x100_0000_01b3);
-            }
-        };
-        self.size.to_le_bytes().into_iter().chain([self.curves as u8]).for_each(&mut add);
-        self.domain.iter().flatten().flat_map(|v| v.to_le_bytes()).for_each(&mut add);
-        self.table.iter().flat_map(|v| v.to_le_bytes()).for_each(&mut add);
-        format!("{:016x}{:016x}", h[0], h[1])
+        let shape = self.size.to_le_bytes().into_iter().chain([self.curves as u8]);
+        let domain = self.domain.iter().flatten().flat_map(|v| v.to_le_bytes());
+        crate::text::key(shape.chain(domain).chain(self.table.iter().flat_map(|v| v.to_le_bytes())))
     }
 
     pub fn entry(&self, i: usize) -> [f32; 3] {
@@ -53,33 +45,13 @@ impl Lut {
     }
 }
 
-const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-/// Base64, little-endian.
+/// Little-endian.
 fn to_text<S: Serializer>(v: &[f16], s: S) -> Result<S::Ok, S::Error> {
-    let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for c in bytes.chunks(3) {
-        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
-        for k in 0..4 {
-            out.push(if k <= c.len() { DIGITS[(n >> (18 - 6 * k) & 63) as usize] as char } else { '=' });
-        }
-    }
-    s.serialize_str(&out)
+    s.serialize_str(&crate::text::encode(&v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()))
 }
 
 fn from_text<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<f16>, D::Error> {
-    let text = String::deserialize(d)?;
-    let (mut bytes, mut held, mut bits) = (Vec::with_capacity(text.len() / 4 * 3), 0u32, 0);
-    for b in text.bytes().filter(|b| *b != b'=') {
-        let v = DIGITS.iter().position(|d| *d == b).ok_or_else(|| serde::de::Error::custom("a damaged colour table"))?;
-        held = held << 6 | v as u32;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            bytes.push((held >> bits) as u8);
-        }
-    }
+    let bytes = crate::text::decode(&String::deserialize(d)?).ok_or_else(|| serde::de::Error::custom("a damaged colour table"))?;
     Ok(bytes.as_chunks::<2>().0.iter().map(|c| f16::from_le_bytes(*c)).collect())
 }
 

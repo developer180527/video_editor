@@ -23,6 +23,10 @@ pub const ADJUSTMENT: &str = "ve.adjustment";
 /// A colour table from a file. Which one is its `lut` parameter, a key into
 /// the project's (not offered as a control: it is chosen by name).
 pub const LUT: &str = "ve.lut";
+/// Takes the shake out of a clip, by how its camera moved: `path`, a key into
+/// the project's (not offered as a control: analyzing the clip sets it). Its
+/// correction goes into the clip's Motion.
+pub const STABILIZE: &str = "ve.stabilize";
 /// The Color panel's grade: basic correction, creative, colour wheels.
 pub const GRADE: &str = "ve.grade";
 
@@ -303,6 +307,17 @@ pub fn all() -> Vec<EffectInfo> {
             wgsl: Some(LUT_WGSL.into()),
             ..info(LUT, "LUT", "Color Correction", vec![p("intensity", "Intensity", Float, 0.0, 100.0, [100.0, 0.0, 0.0, 0.0])])
         },
+        info(STABILIZE, "Stabilizer", "Distort", {
+            let fixed = |p: ParamInfo| ParamInfo { animatable: false, ..p };
+            let choice = |id: &str, label: &str, of: &[&str], d: f64| p(id, label, Choice(of.iter().map(|s| s.to_string()).collect()), 0.0, of.len() as f64 - 1.0, [d, 0.0, 0.0, 0.0]);
+            vec![
+                fixed(choice("result", "Result", &["Smooth Motion", "No Motion"], 0.0)),
+                fixed(p("smoothness", "Smoothness", Float, 0.0, 100.0, [50.0, 0.0, 0.0, 0.0])),
+                fixed(choice("method", "Method", &["Position", "Position, Rotation", "Position, Scale, Rotation"], 2.0)),
+                fixed(choice("framing", "Framing", &["Zoom to Hide Edges", "Show Edges"], 0.0)),
+                fixed(p("max_zoom", "Maximum Zoom", Float, 100.0, 400.0, [150.0, 0.0, 0.0, 0.0])),
+            ]
+        }),
         generator(ADJUSTMENT, "Adjustment Layer", vec![]),
         generator(COLOR_MATTE, "Color Matte", vec![p("color", "Color", Color, 0.0, 1.0, [0.5, 0.5, 0.5, 1.0])]),
         generator(BARS, "Bars", vec![]),

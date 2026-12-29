@@ -78,6 +78,7 @@ enum Request {
     Looping(bool),
     AttachProxy(ve_model::AssetId, String),
     Tracked(Arc<crate::Tracking>),
+    Analyzed(Arc<crate::Analysis>),
     Relink(ve_model::AssetId, String),
     PreviewTrack(ve_model::TrackId, Option<(f32, f32)>),
     SetSource(ve_model::AssetId),
@@ -102,6 +103,10 @@ pub struct EngineClient {
     recording: Mutex<Option<crate::record::Recording>>,
     jobs: crate::Jobs,
     tracking: Arc<Mutex<Tracks>>,
+    /// Clips being analyzed for their Stabilizers, one at a time: whoever
+    /// holds the lock beside them.
+    analyses: Arc<Mutex<Vec<Arc<crate::Analysis>>>>,
+    analyzing: Arc<Mutex<()>>,
     /// Unsaved work from earlier sessions, until recovered or discarded.
     recoverable: Mutex<Vec<crate::Recoverable>>,
 }
@@ -190,6 +195,8 @@ impl Engine {
         let hold = jobs.clone();
         let tracking = Arc::new(Mutex::new(Tracks::default()));
         let tracks = tracking.clone();
+        let analyses = Arc::new(Mutex::new(Vec::<Arc<crate::Analysis>>::new()));
+        let analyzed = analyses.clone();
         std::thread::Builder::new()
             .name("ve-engine".into())
             .spawn(move || {
@@ -342,6 +349,13 @@ impl Engine {
                                 let _ = etx.send(Event::Error(format!("{path}: {err}")));
                             }
                         }
+                        Request::Analyzed(a) => {
+                            let r = a.edit(&self.snapshot()).and_then(|edit| edit.map_or(Ok(()), |e| self.execute(e).map_err(|e| e.to_string())));
+                            if let Err(why) = r {
+                                let _ = etx.send(Event::Error(why));
+                            }
+                            analyzed.lock().unwrap().retain(|x| !Arc::ptr_eq(x, &a));
+                        }
                         Request::Tracked(t) => {
                             let (mut end, last) = t.end();
                             match t.edit(&self.snapshot()) {
@@ -368,7 +382,7 @@ impl Engine {
                 }
             })
             .expect("engine thread");
-        EngineClient { platform, video, stills, tx, shared, events, watch: Mutex::new(Watchdog::default()), recording: Mutex::new(None), jobs, tracking, recoverable }
+        EngineClient { platform, video, stills, tx, shared, events, watch: Mutex::new(Watchdog::default()), recording: Mutex::new(None), jobs, tracking, analyses, analyzing: Default::default(), recoverable }
     }
 }
 
@@ -550,7 +564,9 @@ impl EngineClient {
         if let Some(t) = &tracking {
             t.stop();
         }
-        let parked = self.jobs.wait_parked(until) && tracking.is_none_or(|t| t.wait_over(until));
+        let analyses = self.analyses.lock().unwrap().clone();
+        analyses.iter().for_each(|a| a.stop());
+        let parked = self.jobs.wait_parked(until) && tracking.is_none_or(|t| t.wait_over(until)) && analyses.iter().all(|a| a.wait_over(until));
         let saved_now = saved.recv_timeout(until.saturating_duration_since(std::time::Instant::now())).is_ok();
         if let (Some(extra), false) = (extra, parked && saved_now) {
             let jobs = self.jobs.clone();
@@ -575,6 +591,7 @@ impl EngineClient {
         if let Some(t) = self.tracking() {
             t.stop();
         }
+        self.analyses.lock().unwrap().iter().for_each(|a| a.stop());
         let (tx, done) = mpsc::channel();
         self.send(Request::Quit(tx));
         let _ = done.recv_timeout(LEAVE);
@@ -814,6 +831,28 @@ impl EngineClient {
         g.ended = None;
         g.now = Some(crate::Tracking::start(p.snapshot, p.plugins, self.platform.clone(), self.jobs.context(), request, done)?);
         Ok(())
+    }
+
+    /// Measure how `clip`'s camera moved, for its Stabilizer `effect`, in
+    /// the background (after those asked for before it). `Err`: it cannot be,
+    /// and why.
+    pub fn analyze(&self, clip: ve_model::ClipId, effect: ve_model::EffectId) -> Result<(), String> {
+        let mut g = self.analyses.lock().unwrap();
+        if g.iter().any(|a| a.effect == effect) {
+            return Ok(());
+        }
+        let p = self.published();
+        let tx = self.tx.clone();
+        let done = move |a| {
+            let _ = tx.send(Request::Analyzed(a));
+        };
+        g.push(crate::Analysis::start(p.snapshot, p.plugins, self.platform.clone(), self.jobs.context(), self.analyzing.clone(), clip, effect, done)?);
+        Ok(())
+    }
+
+    /// The clips being analyzed, and those waiting for it.
+    pub fn analyses(&self) -> Vec<Arc<crate::Analysis>> {
+        self.analyses.lock().unwrap().clone()
     }
 
     /// The mask being tracked.

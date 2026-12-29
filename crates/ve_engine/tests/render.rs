@@ -878,3 +878,108 @@ fn masks_follow_what_they_cover() {
     assert_eq!(over(&client).1, TrackEnd::Done);
     check(&client, nest.id, fx.id, &fx.masks[0], 0..half, 3.0);
 }
+
+/// A shaken shot is held still, its edges hidden; made small, it moves within
+/// its own frame. Cutting it and saving it change nothing.
+#[test]
+fn stabilizing_holds_a_shaken_shot() {
+    // Seen through a window that jumps about over a still picture.
+    let scene = "testsrc2=size=800x480:rate=25,loop=loop=-1:size=1,setpts=round(N/25/TB),crop=640:360:x=80+2*floor(12*sin(n*0.9)):y=60+2*floor(9*sin(n*1.37+1))";
+    let Some(file) = generated("shaken.mov", &["-f", "lavfi", "-i", scene, "-t", "2", "-c:v", "mpeg4", "-q:v", "2", "-pix_fmt", "yuv420p"]) else { return eprintln!("skipped: no ffmpeg CLI") };
+    if std::env::var_os("VE_NO_GPU").is_some() {
+        return eprintln!("skipped: VE_NO_GPU");
+    }
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { force_fallback_adapter: std::env::var_os("VE_GPU_FALLBACK").is_some(), ..Default::default() })) else { return eprintln!("skipped: no GPU") };
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("steady");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let platform = || platform_headless::platform(&dir, Arc::new(media_ffmpeg::Ffmpeg::new()));
+    let mut e = Engine::new(platform());
+    e.new_project("t");
+    let asset = e.import(file.to_str().unwrap()).unwrap();
+    let snap = e.snapshot();
+    let seq = snap.active().unwrap().clone();
+    let clip = make_clip(e.plugins(), &seq.format, &snap.assets[&asset], TrackKind::Video, Time::from_seconds(2), None);
+    let id = clip.id;
+    e.execute(edit::overwrite(&snap, seq.id, Time::ZERO, &[(seq.tracks[0].id, Arc::new(clip))]).unwrap()).unwrap();
+    let client = e.spawn(Arc::new(|| {}));
+    let until = |f: &dyn Fn() -> bool| {
+        let since = std::time::Instant::now();
+        while !f() {
+            assert!(since.elapsed() < Duration::from_secs(60), "{:?}", client.drain_events());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let mut comp = Compositor::new(&device);
+    let mut shot = |p: &Snapshot, i: i64| {
+        let seq = p.active().unwrap();
+        let plan = ve_render::evaluate(seq, seq.format.rate.frame_to_time(i), Quality { scale: 0.25, use_proxies: false });
+        let f = ve_engine::frame::resolve(p, plan, &client.plugins(), client.video(), Some(Duration::from_secs(20)));
+        assert!(f.complete && f.missing.is_empty(), "{:?}", f.missing);
+        comp.render(&device, &queue, &f.plan, &f.layers, f.seq_size, f.space);
+        comp.read_output(&device, &queue).unwrap()
+    };
+    let differ = |a: &[u8], b: &[u8]| a.iter().zip(b).map(|(a, b)| a.abs_diff(*b) as f64).sum::<f64>() / a.len() as f64;
+    let mut wobble = |p: &Snapshot| {
+        let first = shot(p, 0).2;
+        (1..46).step_by(4).map(|i| differ(&first, &shot(p, i).2)).fold(0.0, f64::max)
+    };
+    let shaken = wobble(&client.snapshot());
+    let effect = Effect {
+        id: EffectId::new(),
+        plugin: intrinsic::plugin_ref(intrinsic::STABILIZE),
+        enabled: true,
+        params: [("result".to_string(), Param::Constant(Value::Choice(1))), ("max_zoom".to_string(), Param::Constant(Value::Float(200.0)))].into_iter().collect(),
+        masks: Default::default(),
+    };
+    let fx = effect.id;
+    client.execute(ve_engine::Command::AddEffect { clip: id, index: 2, effect: Arc::new(effect) });
+    client.analyze(id, fx).unwrap();
+    until(&|| client.analyses().is_empty() && client.snapshot().paths.len() == 1);
+    let p = client.snapshot();
+    let still = wobble(&p);
+    assert!(shaken > 10.0 && still < shaken / 6.0, "{shaken:.1} → {still:.1}");
+    let zoom = ve_render::steady_zoom(&p, p.find_clip(id).unwrap().2).unwrap();
+    assert!((1.05..1.2).contains(&zoom), "{zoom}");
+    assert_eq!(client.published().undo_label.as_deref(), Some("Stabilize"));
+
+    // The same after a cut (both halves), and out of a file.
+    client.execute(edit::razor(&p, &[id], Time::from_seconds(1), true).unwrap());
+    until(&|| client.snapshot().active().unwrap().tracks[0].clips.len() == 2);
+    let cut = client.snapshot();
+    let mut at = |p: &Snapshot, i| shot(p, i).2;
+    assert_eq!(at(&cut, 30), at(&p, 30));
+    let to = MediaRef(format!("file:{}", dir.join("p.veproj").display()));
+    client.save_as(to.clone());
+    until(&|| !client.published().dirty);
+    let mut other = Engine::new(platform());
+    other.open(to).unwrap();
+    assert_eq!(at(&other.snapshot(), 30), at(&p, 30));
+
+    // Half size, its frame stands still, the picture filling all of it.
+    let mut c = (**p.find_clip(id).unwrap().2).clone();
+    let m = Arc::make_mut(c.effects.iter_mut().find(|e| e.plugin.id == intrinsic::MOTION).unwrap());
+    let Some(Param::Constant(Value::Float(full))) = m.params.get("scale").cloned() else { panic!() };
+    m.params.insert("scale".into(), Param::Constant(Value::Float(full / 2.0)));
+    let mut small = (*p).clone();
+    let mut s = (**small.active().unwrap()).clone();
+    Arc::make_mut(&mut s.tracks[0]).clips[0] = Arc::new(c);
+    small.sequences.insert(s.id, Arc::new(s));
+    let small = Arc::new(small);
+    for i in [3, 11, 20] {
+        let (w, h, px) = shot(&small, i);
+        for y in 0..h {
+            for x in 0..w {
+                let (inside, near) = ((w / 4..w * 3 / 4).contains(&x) && (h / 4..h * 3 / 4).contains(&y), |v: u32, e: u32| v.abs_diff(e) <= 1);
+                if near(x, w / 4) || near(x, w * 3 / 4) || near(y, h / 4) || near(y, h * 3 / 4) {
+                    continue;
+                }
+                let lit = px[((y * w + x) * 4) as usize..][..3].iter().any(|v| *v > 0);
+                // (The scene has black in it: only the outside is certain.)
+                assert!(inside || !lit, "frame {i}: something at {x}, {y}, outside its frame");
+            }
+        }
+    }
+}

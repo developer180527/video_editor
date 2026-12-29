@@ -48,23 +48,25 @@ fn param_values(info: &[ParamInfo], given: &[(String, Value)], space: WorkingSpa
         .collect()
 }
 
+/// A point of an upright picture `size` big, in the picture as it is stored.
+fn stored([x, y]: [f32; 2], size: (u32, u32), turn: u16) -> [f32; 2] {
+    let (w, h) = (size.0.max(1) as f32, size.1.max(1) as f32);
+    let (sw, sh) = if turn % 180 == 90 { (h, w) } else { (w, h) };
+    let [u, v] = ve_render::turn_uv([x / w, y / h], turn);
+    [u * sw, v * sh]
+}
+
 /// `e`'s masks as they are now, on a picture `size` big that is stored
 /// `turn` degrees from upright.
 fn gpu_masks(e: &ve_render::ResolvedEffect, size: (u32, u32), turn: u16) -> Vec<ve_render::GpuMask> {
     let get = |name: &str| e.params.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
-    let (w, h) = (size.0.max(1) as f32, size.1.max(1) as f32);
-    let (sw, sh) = if turn % 180 == 90 { (h, w) } else { (w, h) };
-    let stored = |[x, y]: [f32; 2]| {
-        let [u, v] = ve_render::turn_uv([x / w, y / h], turn);
-        [u * sw, v * sh]
-    };
     e.masks
         .iter()
         .filter(|m| m.enabled)
         .map(|m| {
             let at = m.place(get);
             ve_render::GpuMask {
-                points: m.outline(&at).into_iter().map(stored).collect(),
+                points: m.outline(&at).into_iter().map(|p| stored(p, size, turn)).collect(),
                 feather: at.feather as f32,
                 expansion: at.expansion as f32,
                 opacity: at.opacity as f32 / 100.0,
@@ -174,6 +176,8 @@ impl Resolver<'_> {
         let out = |n: u32| ((n as f32 * self.scale).round() as u32).max(1);
         // The picture, and its size as Motion sees it.
         let mut turn = 0;
+        // Which moment of the media is shown: the frame's own, where there is one.
+        let mut moment = l.source_time;
         let (source, size, generator) = match &l.source {
             ClipSource::Asset { asset, .. } => {
                 let a = self.project.assets.get(asset)?;
@@ -182,6 +186,7 @@ impl Resolver<'_> {
                 // anamorphic pixels are stretched by the size itself).
                 let video = a.info.as_ref().and_then(|i| i.video.as_ref());
                 turn = video.map_or(0, |v| v.rotation);
+                moment = frame.pts + ve_time::Time(frame.duration.ticks() / 2);
                 let size = video.map_or((frame.width, frame.height), |v| v.display_size());
                 (LayerSource::Frame(frame), size, None)
             }
@@ -220,7 +225,7 @@ impl Resolver<'_> {
                 (LayerSource::Nested(Box::new(NestedLayers { width: plan.width, height: plan.height, seq_size: nsize, layers })), nsize, None)
             }
         };
-        let motion = l.motion(seq_size, size);
+        let (motion, frame) = l.steadied(self.project, seq_size, size, moment);
         let (opacity, blend) = l.opacity();
         let effects = l
             .effects
@@ -252,7 +257,13 @@ impl Resolver<'_> {
             })
             .collect();
         // Opacity's masks are the clip's own.
-        let masks = l.effects.iter().find(|e| e.plugin.id == intrinsic::OPACITY).map(|e| gpu_masks(e, size, turn)).unwrap_or_default();
+        let mut masks = l.effects.iter().find(|e| e.plugin.id == intrinsic::OPACITY).map(|e| gpu_masks(e, size, turn)).unwrap_or_default();
+        // Stabilized, it stays within the frame it had.
+        if let Some(frame) = frame {
+            masks.truncate(8);
+            let mode = if masks.is_empty() { MaskMode::Add } else { MaskMode::Intersect };
+            masks.push(ve_render::GpuMask { points: frame.map(|p| stored(p, size, turn)).to_vec(), feather: 0.0, expansion: 0.0, opacity: 1.0, inverted: false, mode });
+        }
         let transition = l.transition.as_ref().map(|t| {
             // A transition without a picture of its own (an audio crossfade
             // put on video) dissolves.

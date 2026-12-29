@@ -386,12 +386,12 @@ struct Masks {
     size: vec4<f32>,
     // By shape: corners, feather, opacity, mode (0 add, 1 subtract, 2
     // intersect; 4 more when inverted).
-    kind: array<vec4<f32>, 8>,
+    kind: array<vec4<f32>, 9>,
     // Expansion.
-    more: array<vec4<f32>, 8>,
+    more: array<vec4<f32>, 9>,
     // The box beyond which there is none of it.
-    box: array<vec4<f32>, 8>,
-    corners: array<vec4<f32>, 512>,
+    box: array<vec4<f32>, 9>,
+    corners: array<vec4<f32>, 576>,
 };
 @group(0) @binding(0) var<uniform> m: Masks;
 
@@ -742,7 +742,7 @@ const QUAD_BYTES: u64 = 5 * 16;
 const EFFECT_BYTES: u64 = (64 * 4 + 4) * 4;
 const DISPLAY_BYTES: u64 = 3 * 16;
 /// Shapes one effect is kept to at most.
-const MASKS: usize = 8;
+const MASKS: usize = 9;
 const MASK_BYTES: u64 = ((1 + 3 * MASKS + MASKS * ve_model::MASK_POINTS / 2) * 16) as u64;
 
 fn uniform_buf(device: &wgpu::Device, size: u64) -> Uniform {

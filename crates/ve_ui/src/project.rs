@@ -356,7 +356,7 @@ pub fn effects_list(ui: &mut Ui, app: &mut EditorUi) {
     let video_tr = of(&|e| e.kind == EffectKind::Transition && e.wgsl.is_some());
     let audio_tr = of(&|e| e.kind == EffectKind::Transition && e.wgsl.is_none());
     let generators = of(&|e| e.kind == EffectKind::Generator);
-    let filters = of(&|e| e.kind == EffectKind::Filter && !matches!(e.implementation, Implementation::Intrinsic));
+    let filters = of(&|e| e.kind == EffectKind::Filter && (!matches!(e.implementation, Implementation::Intrinsic) || e.plugin.id == ve_engine::intrinsic::STABILIZE));
     let audio_fx = of(&|e| e.kind == EffectKind::AudioFilter);
     if !q.is_empty() && video_tr.is_empty() && audio_tr.is_empty() && generators.is_empty() && filters.is_empty() && audio_fx.is_empty() {
         ui.space(6.0);
@@ -479,5 +479,13 @@ pub fn add_effect(app: &mut EditorUi, clip: ClipId, plugin: &PluginRef) {
     let params = info.params.iter().map(|p| (p.id.clone(), Param::Constant(ve_engine::default_value(&p.kind, p.default)))).collect();
     let effect = Effect { id: EffectId::new(), plugin: plugin.clone(), enabled: true, params, masks: Default::default() };
     let index = c.effects.len();
+    let stabilize = (plugin.id == ve_engine::intrinsic::STABILIZE).then_some(effect.id);
+    if stabilize.is_some() && c.effects.iter().any(|e| e.plugin == *plugin) {
+        app.errors.push("This clip has a Stabilizer already.".into());
+        return;
+    }
     app.run(Command::AddEffect { clip, index, effect: Arc::new(effect) });
+    if let Some(effect) = stabilize {
+        app.analyze(clip, effect);
+    }
 }

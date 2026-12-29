@@ -297,7 +297,7 @@ pub(crate) fn on_monitor(ui: &mut Ui, app: &mut EditorUi, r: &Response, scale: f
     let [w, h] = app.picture_size(&clip);
     let t = app.playhead - clip.timeline_start;
     let e = clip.effects.iter().find(|e| e.id == effect)?.clone();
-    let placed = Placed(ve_render::motion_at(&clip, t, (seq.format.width, seq.format.height), (w as u32, h as u32)));
+    let placed = Placed(ve_render::motion_at(app.snap(), &clip, t, (seq.format.width, seq.format.height), (w as u32, h as u32)));
     let seq_of = |p: [f64; 2]| placed.out(p).map(|v| v as f32);
     let pointer_seq = to_seq(r.mouse_pos);
     let pointer = placed.back(pointer_seq.map(|v| v as f64));

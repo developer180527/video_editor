@@ -24,7 +24,7 @@ pub use stills::{Stills, Thumb, PEAKS_PER_SECOND};
 pub use loudness::{Loudness, LoudnessMeter};
 pub use mixer::{db_to_gain, Levels, Mixer, TrackMix};
 pub use playback::{Meters, Playback};
-pub use track::{Luma, LumaReader, Moved, Tracker};
+pub use track::{Camera, Luma, LumaReader, Tracker};
 pub use video::{Lookup, VideoPool};
 
 use std::sync::Arc;

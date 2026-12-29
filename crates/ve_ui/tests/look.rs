@@ -1484,3 +1484,27 @@ fn masks_are_tracked_from_effect_controls() {
     assert!(of == r && matches!(&end, ve_engine::TrackEnd::Failed(why) if why.contains("Tikal")), "{end:?}");
     assert!(app.engine.track_mask(ve_engine::TrackRequest { from: Time::from_seconds(100), ..r }).is_err(), "not on the clip");
 }
+
+/// The Stabilizer is among the effects, goes on once, and says what it needs.
+#[test]
+fn stabilizer_in_effect_controls() {
+    let mut app = editor();
+    let clip = clip_on(&app, 0, 0);
+    app.view.selection = vec![clip.id];
+    let plugin = ve_engine::intrinsic::plugin_ref(ve_engine::intrinsic::STABILIZE);
+    ve_ui::add_effect(&mut app, clip.id, &plugin);
+    let has = |c: &EngineClient| c.snapshot().find_clip(clip.id).unwrap().2.effects.iter().filter(|e| e.plugin == plugin).count();
+    // Its file is not there: over at once, nothing measured.
+    wait(&app.engine, |c| has(c) == 1 && c.analyses().is_empty());
+    assert!(app.engine.snapshot().paths.is_empty());
+    let mut ui = Ui::with_rasterizer(ve_ui::theme(), ve_ui::ui_font(FONT));
+    frame(&mut ui, &mut app);
+    ve_ui::add_effect(&mut app, clip.id, &plugin);
+    render(&mut app, 2000, 1129, "stabilizer.png", |app| {
+        for t in [ve_ui::Tab::EffectControls, ve_ui::Tab::Effects] {
+            let at = app.dock().find_tab(|x| *x == t).unwrap();
+            app.dock_mut().focus_tab(at);
+        }
+    });
+    assert_eq!(has(&app.engine), 1);
+}

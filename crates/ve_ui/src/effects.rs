@@ -153,7 +153,8 @@ fn tree(ui: &mut Ui, app: &mut EditorUi, clip: &Arc<Clip>, video: bool) {
                 Some(Param::Constant(Value::Text(k))) => app.snap().luts.get(k).map_or(label, |l| format!("LUT: {}", l.name)),
                 _ => label,
             };
-            let intrinsic = info.is_some_and(|i| matches!(i.implementation, Implementation::Intrinsic));
+            let steady = e.plugin.id == ve_engine::intrinsic::STABILIZE;
+            let intrinsic = !steady && info.is_some_and(|i| matches!(i.implementation, Implementation::Intrinsic));
             let mut open = !app.view.closed.contains(&e.id);
             let (_, s) = row(ui, ("g", e.id), 20.0, |ui| group(ui, app, clip, e, &label, intrinsic, &mut open, info), |ui| lane(ui, span, None));
             seek = seek.or(s);
@@ -164,6 +165,10 @@ fn tree(ui: &mut Ui, app: &mut EditorUi, clip: &Arc<Clip>, video: bool) {
                 continue;
             }
             let Some(info) = info else { continue };
+            if steady {
+                let (_, s) = row(ui, ("steady", e.id), 22.0, |ui| analysis_row(ui, app, clip, e), |ui| lane(ui, span, None));
+                seek = seek.or(s);
+            }
             for p in &info.params {
                 seek = seek.or(param_row(ui, app, clip, e, p, clip_time, span));
             }
@@ -185,6 +190,47 @@ fn tree(ui: &mut Ui, app: &mut EditorUi, clip: &Arc<Clip>, video: bool) {
     if let Some(t) = seek {
         app.seek(t.round_to_frame(rate));
     }
+}
+
+impl EditorUi {
+    /// Measure how `clip`'s camera moved, for its Stabilizer.
+    pub(crate) fn analyze(&mut self, clip: ClipId, effect: EffectId) {
+        if let Err(why) = self.engine.analyze(clip, effect) {
+            self.errors.push(why);
+        }
+    }
+}
+
+/// A Stabilizer's analysis: how far it is, or whether it is needed.
+fn analysis_row(ui: &mut Ui, app: &mut EditorUi, clip: &Arc<Clip>, e: &Effect) {
+    let t = ui.theme.clone();
+    let line = Layout::row().width(Size::Grow(1.0)).height(Size::Fixed(20.0)).padding(Insets::xy(22.0, 0.0)).gap(8.0).align(Align::Start, Align::Center);
+    ui.container(line, Frame::none(), |ui| {
+        let say = |ui: &mut Ui, s: &str| ui.text_with(s, t.metrics.font_size, t.palette.text_muted);
+        if let Some(a) = app.engine.analyses().into_iter().find(|a| a.effect == e.id) {
+            say(ui, "Analyzing");
+            ui.container(Layout::row().width(Size::Grow(1.0)).height(Size::Fixed(18.0)).align(Align::Start, Align::Center), Frame::none(), |ui| {
+                ui.progress("", Some(a.progress()));
+            });
+            if ui.button_keyed(("steady-stop", e.id), "Stop").clicked {
+                a.stop();
+            }
+            return;
+        }
+        let path = match e.params.get("path") {
+            Some(Param::Constant(Value::Text(k))) => app.snap().paths.get(k).cloned(),
+            _ => None,
+        };
+        let (label, state) = match path {
+            None => ("Analyze", "Not analyzed yet".to_string()),
+            Some(p) if !ve_engine::is_analyzed(clip, &p) => ("Analyze", "Part of the clip is not analyzed".into()),
+            Some(_) => ("Analyze Again", ve_render::steady_zoom(app.snap(), clip).filter(|_| e.enabled).map_or(String::new(), |z| format!("Zoomed in {:.1}%", (z - 1.0) * 100.0))),
+        };
+        if ui.button_keyed(("steady-go", e.id), label).clicked {
+            app.analyze(clip.id, e.id);
+        }
+        say(ui, &state);
+    });
 }
 
 /// The clip's own rows above its effects: speed, and the audio channels or
@@ -648,7 +694,11 @@ fn param_row(ui: &mut Ui, app: &mut EditorUi, clip: &Arc<Clip>, e: &Arc<Effect>,
                     (ParamKind::Choice(options), Value::Choice(c)) => {
                         let opts: Vec<&str> = options.iter().map(String::as_str).collect();
                         let mut sel = c as usize;
-                        ui.container(Layout::row().width(Size::Fixed(110.0)).height(Size::Fixed(20.0)), Frame::none(), |ui| {
+                        // As wide as its longest choice, or it would run on
+                        // under what comes after it.
+                        let size = ui.theme.metrics.font_size;
+                        let longest = opts.iter().map(|o| ui.fonts.measure(ui.font, size, o).x).fold(0.0, f32::max);
+                        ui.container(Layout::row().width(Size::Fixed((longest + 34.0).max(110.0))).height(Size::Fixed(20.0)), Frame::none(), |ui| {
                             ui.combo(&format!("{}-{}", e.id, p.id), &mut sel, &opts);
                             if sel != c as usize {
                                 commit = Some(Value::Choice(sel as u32));
