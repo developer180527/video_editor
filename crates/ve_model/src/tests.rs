@@ -240,7 +240,7 @@ fn a_curve_timed_outside_its_segment_is_refused() {
         let mut params = OrdMap::new();
         params.insert("x".to_string(), Param::Animated(vec![Keyframe { time: Time::ZERO, value: Value::Float(0.0), interp }]));
         let plugin = PluginRef { api: PluginApi::Builtin, id: "fx".into(), major_version: 1 };
-        clip.effects.push_back(Arc::new(Effect { id: EffectId::new(), plugin, enabled: true, params }));
+        clip.effects.push_back(Arc::new(Effect { id: EffectId::new(), plugin, enabled: true, params, masks: Default::default() }));
         validate(&p)
     };
     assert_eq!(with(Interp::EASE_IN_OUT), Ok(()));

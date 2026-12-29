@@ -1347,3 +1347,104 @@ fn adjustment_layers_and_looks() {
         app.dock_mut().focus_tab(at);
     });
 }
+
+/// Masks with the pointer: dragged by the middle, sized by a corner, turned
+/// by the knob, a path clicked out and a point of it moved — each drag one
+/// undo step — on a clip that Motion has scaled.
+#[test]
+fn masks_on_the_monitor() {
+    use ve_ui::MaskFocus;
+    let mut app = editor();
+    let mut ui = Ui::with_rasterizer(ve_ui::theme(), ve_ui::ui_font(FONT));
+    let clip = clip_on(&app, 0, 0); // Tikal on V1, 0 s to 6 s
+    let effect = clip.effects.iter().find(|e| e.plugin.id == ve_engine::intrinsic::OPACITY).unwrap().id;
+    let motion = clip.effects.iter().find(|e| e.plugin.id == ve_engine::intrinsic::MOTION).unwrap().id;
+    app.engine.execute(Command::SetEffectParam { clip: clip.id, effect: motion, param: "scale".into(), value: Some(Param::Constant(Value::Float(50.0))) });
+    let mask = Mask::new("Mask 1", MaskShape::Ellipse);
+    let mut c = (*clip_on(&app, 0, 0)).clone();
+    let e = Arc::make_mut(c.effects.iter_mut().find(|e| e.id == effect).unwrap());
+    for (k, v) in [("center", [960.0, 540.0]), ("size", [800.0, 400.0])] {
+        e.params.insert(mask.param(k), Param::Constant(Value::Vec2(v)));
+    }
+    e.masks.push_back(Arc::new(mask.clone()));
+    wait(&app.engine, |c| c.published().undo_label.as_deref() == Some("Change scale"));
+    let scaled = clip_on(&app, 0, 0);
+    let m = c.effects.iter().position(|e| e.id == motion).unwrap();
+    c.effects.set(m, scaled.effects[m].clone());
+    app.engine.execute(Command::SetClip { clip: Arc::new(c) });
+    app.view.selection = vec![clip.id];
+    app.view.mask = Some(MaskFocus::Mask { clip: clip.id, effect, mask: mask.id });
+    let place = |app: &EditorUi, m: &Mask| {
+        let c = clip_on(app, 0, 0);
+        let e = c.effects.iter().find(|e| e.id == effect).unwrap().clone();
+        m.place(|k| e.params.get(k).map(|p| p.value_at(Time::from_seconds(2))))
+    };
+    wait(&app.engine, |_| place(&app, &mask).size == [800.0, 400.0]);
+    for _ in 0..4 {
+        frame(&mut ui, &mut app);
+    }
+    let f = app.monitor_rect().unwrap();
+    // Picture pixels to the screen: the clip at half size in the middle.
+    let k = f.w / 1920.0;
+    let at = move |x: f32, y: f32| Vec2::new(f.x + (960.0 + (x - 960.0) * 0.5) * k, f.y + (540.0 + (y - 540.0) * 0.5) * k);
+    let drag = |ui: &mut Ui, app: &mut EditorUi, from: Vec2, to: Vec2| {
+        ui.push(InputEvent::PointerMoved { pos: from });
+        frame(ui, app);
+        ui.push(InputEvent::PointerButton { button: PointerButton::Primary, pressed: true });
+        frame(ui, app);
+        for i in 1..=5 {
+            let t = i as f32 / 5.0;
+            ui.push(InputEvent::PointerMoved { pos: Vec2::new(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t) });
+            frame(ui, app);
+        }
+        ui.push(InputEvent::PointerButton { button: PointerButton::Primary, pressed: false });
+        for _ in 0..3 {
+            frame(ui, app);
+        }
+    };
+    let close = |a: f64, b: f64, by: f64| (a - b).abs() < by;
+    // Moved by 200 across and 100 up, in the clip's own pixels.
+    drag(&mut ui, &mut app, at(960.0, 540.0), at(1160.0, 440.0));
+    wait(&app.engine, |_| { let p = place(&app, &mask); close(p.center[0], 1160.0, 6.0) && close(p.center[1], 440.0, 6.0) });
+    app.engine.undo();
+    wait(&app.engine, |_| place(&app, &mask).center == [960.0, 540.0]);
+    for _ in 0..3 {
+        frame(&mut ui, &mut app);
+    }
+    // Sized by its lower right corner.
+    drag(&mut ui, &mut app, at(1360.0, 740.0), at(1460.0, 840.0));
+    wait(&app.engine, |_| { let p = place(&app, &mask); close(p.size[0], 1000.0, 12.0) && close(p.size[1], 600.0, 12.0) });
+    // Turned by the knob above it, a quarter round.
+    let knob = at(960.0, 240.0);
+    drag(&mut ui, &mut app, Vec2::new(knob.x, knob.y - 24.0), at(1600.0, 540.0));
+    wait(&app.engine, |_| close(place(&app, &mask).rotation, 90.0, 3.0));
+    render(&mut app, 2000, 1129, "masks.png", |app| {
+        let at = app.dock().find_tab(|t| *t == ve_ui::Tab::EffectControls).unwrap();
+        app.dock_mut().focus_tab(at);
+    });
+
+    // A path: three clicks, then the first again.
+    app.view.mask = Some(MaskFocus::Draw { clip: clip.id, effect, points: vec![] });
+    frame(&mut ui, &mut app);
+    for p in [at(600.0, 300.0), at(1300.0, 300.0), at(900.0, 800.0), at(600.0, 300.0)] {
+        drag(&mut ui, &mut app, p, p);
+    }
+    let path = |app: &EditorUi| clip_on(app, 0, 0).effects.iter().find(|e| e.id == effect).unwrap().masks.get(1).cloned();
+    wait(&app.engine, |_| path(&app).is_some());
+    let drawn = path(&app).unwrap();
+    let p = place(&app, &drawn);
+    assert!(close(p.center[0], 950.0, 6.0) && close(p.size[0], 700.0, 10.0) && close(p.size[1], 500.0, 10.0), "{p:?}");
+    for _ in 0..3 {
+        frame(&mut ui, &mut app);
+    }
+    drag(&mut ui, &mut app, at(900.0, 800.0), at(900.0, 600.0));
+    let low = |app: &EditorUi| {
+        let m = path(app).unwrap();
+        m.outline(&place(app, &m)).iter().map(|p| p[1]).fold(0.0, f32::max) as f64
+    };
+    wait(&app.engine, |_| close(low(&app), 600.0, 8.0));
+    app.engine.undo();
+    wait(&app.engine, |_| close(low(&app), 800.0, 8.0));
+    app.engine.undo();
+    wait(&app.engine, |_| path(&app).is_none());
+}

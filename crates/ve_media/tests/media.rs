@@ -110,6 +110,7 @@ fn project(file: &std::path::Path) -> (Project, SequenceId) {
                 id: EffectId::new(),
                 plugin: PluginRef { api: PluginApi::Builtin, id: "ve.volume".into(), major_version: 1 },
                 enabled: true,
+                masks: Default::default(),
                 params,
             })]
             .into_iter()

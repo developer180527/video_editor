@@ -238,6 +238,16 @@ bound as `source_b`: the frozen shader contract needed nothing new
 a table in use is copied into the project (`Project::luts`, by content), so a
 grade opens the same on any machine. Tables only tried are left out on saving.
 
+### D22. Masks belong to effects, and their numbers are parameters
+`Effect::masks` says what shapes an effect is kept to and how they join; where
+each lies, its feather, expansion and opacity are entries in the effect's own
+`params` (`mask/<id>/feather`), so keyframes, graphs, trims and undo needed
+nothing new. They are in the picture's own pixels, before Motion. The
+compositor turns each shape into corners and computes the distance to its edge
+per pixel, once, into a small texture kept until the shape changes (so a still
+mask costs nothing), then puts the picture from before the effect back outside
+it with two blended draws. Masks on Opacity cut out the clip itself.
+
 ## Phases
 
 | Phase | Done when (on desktop **and** iPad) |

@@ -38,7 +38,7 @@ pub fn make_generator_clip(registry: &Registry, format: &SequenceFormat, plugin:
     let info = registry.find(plugin)?;
     let params = info.params.iter().map(|p| (p.id.clone(), Param::Constant(default_value(&p.kind, p.default)))).collect();
     let mut effects = Vector::new();
-    effects.push_back(Arc::new(Effect { id: EffectId::new(), plugin: plugin.clone(), enabled: true, params }));
+    effects.push_back(Arc::new(Effect { id: EffectId::new(), plugin: plugin.clone(), enabled: true, params, masks: Default::default() }));
     effects.append(intrinsics(registry, format, TrackKind::Video, (format.width, format.height)));
     Some(clip_of(ClipSource::Generator { plugin: plugin.clone() }, info.name.clone(), effects, duration, None))
 }
@@ -83,7 +83,7 @@ fn intrinsics(registry: &Registry, format: &SequenceFormat, kind: TrackKind, siz
                     (p.id.clone(), Param::Constant(default_value(&p.kind, d)))
                 })
                 .collect();
-            Arc::new(Effect { id: EffectId::new(), plugin: info.plugin.clone(), enabled: true, params })
+            Arc::new(Effect { id: EffectId::new(), plugin: info.plugin.clone(), enabled: true, params, masks: Default::default() })
         })
         .collect()
 }

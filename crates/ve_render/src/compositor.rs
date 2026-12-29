@@ -82,6 +82,20 @@ pub struct GpuEffect {
     pub mips: bool,
     /// Numbers the shader reads as `source_b` (a colour table).
     pub table: Option<Arc<Table>>,
+    /// Keep it to these shapes: outside them the picture stays as it was.
+    pub masks: Vec<GpuMask>,
+}
+
+/// A shape, in the stored picture's pixels at full quality.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GpuMask {
+    pub points: Vec<[f32; 2]>,
+    pub feather: f32,
+    pub expansion: f32,
+    /// 0..1.
+    pub opacity: f32,
+    pub inverted: bool,
+    pub mode: ve_model::MaskMode,
 }
 
 /// A picture of numbers for a shader: half-float RGBA. Known by its address:
@@ -114,6 +128,8 @@ pub struct RenderLayer {
     pub opacity: f32,
     pub blend: Blend,
     pub effects: Vec<GpuEffect>,
+    /// Shapes the layer itself is kept to (after its effects).
+    pub masks: Vec<GpuMask>,
     /// Inside a transition: the other layer and the transition's shader.
     pub transition: Option<Box<RenderTransition>>,
     /// Degrees the stored picture turns clockwise to stand upright (a phone
@@ -125,7 +141,7 @@ pub struct RenderLayer {
 impl RenderLayer {
     /// A plain layer showing `frame` at its own size.
     pub fn of_frame(frame: Arc<VideoFrame>, motion: Motion, opacity: f32) -> Self {
-        RenderLayer { size: (frame.width, frame.height), source: LayerSource::Frame(frame), motion, opacity, blend: Blend::Normal, effects: vec![], transition: None, turn: 0 }
+        RenderLayer { size: (frame.width, frame.height), source: LayerSource::Frame(frame), motion, opacity, blend: Blend::Normal, effects: vec![], masks: vec![], transition: None, turn: 0 }
     }
 }
 
@@ -359,6 +375,96 @@ fn fs_quad(i: QOut) -> @location(0) vec4<f32> {
     return textureSample(layer, samp, i.uv) * q.opacity.x;
 }
 "#;
+
+/// Masks: how much of each pixel lies in the shapes. Drawn into a texture
+/// of its own, and again only when the shapes change.
+const MASK: &str = r#"
+const SHAPES: u32 = 8u;
+const CORNERS: u32 = 128u;
+struct Masks {
+    // The picture's size, and how many shapes.
+    size: vec4<f32>,
+    // By shape: corners, feather, opacity, mode (0 add, 1 subtract, 2
+    // intersect; 4 more when inverted).
+    kind: array<vec4<f32>, 8>,
+    // Expansion.
+    more: array<vec4<f32>, 8>,
+    // The box beyond which there is none of it.
+    box: array<vec4<f32>, 8>,
+    corners: array<vec4<f32>, 512>,
+};
+@group(0) @binding(0) var<uniform> m: Masks;
+
+fn corner(s: u32, i: u32) -> vec2<f32> {
+    let v = m.corners[s * (CORNERS / 2u) + i / 2u];
+    if (i % 2u == 0u) { return v.xy; }
+    return v.zw;
+}
+// How far `p` is from shape `s`'s edge; below zero inside.
+fn distance_to(s: u32, p: vec2<f32>) -> f32 {
+    let n = u32(m.kind[s].x);
+    var near = 1e20;
+    var inside = 1.0;
+    var b = corner(s, n - 1u);
+    for (var i = 0u; i < n; i++) {
+        let a = corner(s, i);
+        let e = b - a;
+        let w = p - a;
+        let off = w - e * clamp(dot(w, e) / max(dot(e, e), 1e-9), 0.0, 1.0);
+        near = min(near, dot(off, off));
+        let up = p.y >= a.y;
+        let down = p.y < b.y;
+        let left = e.x * w.y > e.y * w.x;
+        if ((up && down && left) || (!up && !down && !left)) { inside = -inside; }
+        b = a;
+    }
+    return inside * sqrt(near);
+}
+fn amount(uv: vec2<f32>, texel: f32) -> f32 {
+    let p = uv * m.size.xy;
+    let n = u32(m.size.z);
+    var all = 0.0;
+    for (var s = 0u; s < n; s++) {
+        let k = m.kind[s];
+        let edge = max(k.y, texel);
+        let q = m.box[s];
+        var a = 0.0;
+        if (p.x > q.x && p.y > q.y && p.x < q.z && p.y < q.w) {
+            a = 1.0 - smoothstep(-0.5 * edge, 0.5 * edge, distance_to(s, p) - m.more[s].x);
+        }
+        var mode = k.w;
+        if (mode > 3.5) { a = 1.0 - a; mode -= 4.0; }
+        a *= k.z;
+        // The first one, taken away or intersected, starts from everything.
+        if (s == 0u && mode > 0.5) { all = 1.0; }
+        if (mode < 0.5) { all = max(all, a); } else if (mode < 1.5) { all *= 1.0 - a; } else { all = min(all, a); }
+    }
+    return all;
+}
+@fragment
+fn fs_mask(i: VsOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(amount(i.uv, abs(dpdx(i.uv.x)) * m.size.x), 0.0, 0.0, 1.0);
+}
+"#;
+
+/// The two draws that put the picture from before an effect back outside its
+/// masks: scale what is there, then add the rest of what was.
+const MASK_USE: &str = r#"
+@group(0) @binding(1) var before: texture_2d<f32>;
+@group(0) @binding(2) var mask: texture_2d<f32>;
+@group(0) @binding(3) var samp: sampler;
+
+@fragment
+fn fs_keep(i: VsOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0, 0.0, 0.0, textureSampleLevel(mask, samp, i.uv, 0.0).r);
+}
+@fragment
+fn fs_before(i: VsOut) -> @location(0) vec4<f32> {
+    return textureSampleLevel(before, samp, i.uv, 0.0) * (1.0 - textureSampleLevel(mask, samp, i.uv, 0.0).r);
+}
+"#;
+
+const MASK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R16Float;
 
 const DISPLAY: &str = r#"
 struct Display {
@@ -607,6 +713,9 @@ struct Slot {
     effect_bg: Vec<[Option<wgpu::BindGroup>; 2]>,
     /// The table each of those was made with.
     effect_tables: Vec<Option<Arc<Table>>>,
+    /// Each effect's masks, and last the layer's own: their shapes, and
+    /// those drawn.
+    masks: Vec<(Uniform, Option<Target>)>,
     /// By texture, then by level (reading the level above).
     mip_bg: [Vec<wgpu::BindGroup>; 2],
     /// A layer with effects shown much smaller than it is stored: the
@@ -632,6 +741,9 @@ const DECODE_BYTES: u64 = 8 * 16;
 const QUAD_BYTES: u64 = 5 * 16;
 const EFFECT_BYTES: u64 = (64 * 4 + 4) * 4;
 const DISPLAY_BYTES: u64 = 3 * 16;
+/// Shapes one effect is kept to at most.
+const MASKS: usize = 8;
+const MASK_BYTES: u64 = ((1 + 3 * MASKS + MASKS * ve_model::MASK_POINTS / 2) * 16) as u64;
 
 fn uniform_buf(device: &wgpu::Device, size: u64) -> Uniform {
     let buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -653,13 +765,15 @@ struct Uniform {
 }
 
 impl Uniform {
-    fn set(&mut self, queue: &wgpu::Queue, v: &[f32]) {
+    /// True if that changed it.
+    fn set(&mut self, queue: &wgpu::Queue, v: &[f32]) -> bool {
         let same = self.held.len() == v.len() && self.held.iter().zip(v).all(|(a, b)| a.to_bits() == b.to_bits());
         if !same {
             queue.write_buffer(&self.buf, 0, &floats(v));
             self.held.clear();
             self.held.extend_from_slice(v);
         }
+        !same
     }
 }
 
@@ -677,6 +791,7 @@ impl Slot {
             quad_bg: [None, None],
             effect_bg: Vec::new(),
             effect_tables: Vec::new(),
+            masks: Vec::new(),
             mip_bg: [Vec::new(), Vec::new()],
             whole: None,
             whole_key: (0, 0, 0),
@@ -783,6 +898,10 @@ pub struct Compositor {
     /// Puts a picture in the place of what is there, by a constant amount
     /// (over is not that where either is see-through).
     replace: wgpu::RenderPipeline,
+    mask_draw: wgpu::RenderPipeline,
+    /// Scale what is there by the masks; add back what was before.
+    mask_keep: wgpu::RenderPipeline,
+    mask_before: wgpu::RenderPipeline,
     /// Tables on the GPU, newest last.
     tables: Vec<(Arc<Table>, wgpu::TextureView)>,
     display: wgpu::RenderPipeline,
@@ -909,6 +1028,14 @@ impl Compositor {
             .collect();
         let by_constant = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::OneMinusConstant, operation: wgpu::BlendOperation::Add };
         let replace = pipeline(device, COMPOSITE, "vs_quad", "fs_quad", &one_layout, WORKING_FORMAT, Some(wgpu::BlendState { color: by_constant, alpha: by_constant }));
+        let both = |src_factor, dst_factor| {
+            let c = wgpu::BlendComponent { src_factor, dst_factor, operation: wgpu::BlendOperation::Add };
+            Some(wgpu::BlendState { color: c, alpha: c })
+        };
+        let mask_draw = pipeline(device, &format!("{COMMON}{MASK}"), "vs_full", "fs_mask", &one_layout, MASK_FORMAT, None);
+        let mask_src = format!("{COMMON}{MASK_USE}");
+        let mask_keep = pipeline(device, &mask_src, "vs_full", "fs_keep", &decode_layout, WORKING_FORMAT, both(wgpu::BlendFactor::Zero, wgpu::BlendFactor::SrcAlpha));
+        let mask_before = pipeline(device, &mask_src, "vs_full", "fs_before", &decode_layout, WORKING_FORMAT, both(wgpu::BlendFactor::One, wgpu::BlendFactor::One));
         let display = pipeline(device, &format!("{COMMON}{DISPLAY}"), "vs_full", "fs_display", &one_layout, DISPLAY_FORMAT, None);
         let display_deep = pipeline(device, &format!("{COMMON}{DISPLAY}"), "vs_full", "fs_display_deep", &one_layout, DEEP_FORMAT, None);
         let mip = pipeline(device, &format!("{COMMON}{MIP}"), "vs_full", "fs_mip", &one_layout, WORKING_FORMAT, None);
@@ -924,6 +1051,9 @@ impl Compositor {
             one_layout,
             composite,
             replace,
+            mask_draw,
+            mask_keep,
+            mask_before,
             tables: Vec::new(),
             display,
             display_deep,
@@ -1364,7 +1494,11 @@ impl Compositor {
         self.layer_pair(device, i, out.0, out.1, levels);
         let first = self.slots[i].pair.as_ref().unwrap()[0].base.clone();
         self.copy(device, enc, target, &first);
-        let cur = self.run_effects(device, queue, enc, i, &layer.effects, out.0 as f32 / seq_size.0.max(1) as f32);
+        let cur = self.run_effects(device, queue, enc, i, &layer.effects, out.0 as f32 / seq_size.0.max(1) as f32, (layer.size.0 as f32, layer.size.1 as f32));
+        if !layer.masks.is_empty() {
+            let now = self.slots[i].pair.as_ref().unwrap()[cur].base.clone();
+            self.keep_to(device, queue, enc, i, layer.effects.len(), &layer.masks, (layer.size.0 as f32, layer.size.1 as f32), &now, Some(target));
+        }
         // The layer's shape, showing the picture that lies under it.
         let mut corners = quad(&layer.motion, (layer.size.0 as f32, layer.size.1 as f32), (seq_size.0 as f32, seq_size.1 as f32));
         for c in &mut corners {
@@ -1557,7 +1691,13 @@ impl Compositor {
             pass.draw(0..3, 0..1);
         }
         // 2. Effects.
-        let cur = self.run_effects(device, queue, enc, i, &layer.effects, fx_scale);
+        // (Masks are in the picture as it is stored: on its side, perhaps.)
+        let size = if turned { (layer.size.1 as f32, layer.size.0 as f32) } else { (layer.size.0 as f32, layer.size.1 as f32) };
+        let cur = self.run_effects(device, queue, enc, i, &layer.effects, fx_scale, size);
+        if !layer.masks.is_empty() {
+            let now = self.slots[i].pair.as_ref().unwrap()[cur].base.clone();
+            self.keep_to(device, queue, enc, i, layer.effects.len(), &layer.masks, size, &now, None);
+        }
 
         // 3. Mip chain, when the layer is drawn below half size (or has
         // effects): each level a 2×2 average of the one above.
@@ -1590,7 +1730,8 @@ impl Compositor {
     /// Run `effects` over slot `i`'s picture (in the first texture of its
     /// pair); which of the pair holds the result. `scale`: texture pixels
     /// per pixel of the picture at full quality.
-    fn run_effects(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, i: usize, effects: &[GpuEffect], fx_scale: f32) -> usize {
+    #[allow(clippy::too_many_arguments)]
+    fn run_effects(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, i: usize, effects: &[GpuEffect], fx_scale: f32, size: (f32, f32)) -> usize {
         let mut cur = 0;
         for (k, e) in effects.iter().enumerate() {
             if self.effect_pipeline(device, e).is_none() {
@@ -1638,9 +1779,67 @@ impl Compositor {
             pass.set_bind_group(0, s.effect_bg[k][cur].as_ref(), &[]);
             pass.draw(0..3, 0..1);
             drop(pass);
+            if !e.masks.is_empty() {
+                let pair = self.slots[i].pair.as_ref().unwrap();
+                let (was, now) = (pair[cur].base.clone(), pair[nxt].base.clone());
+                self.keep_to(device, queue, enc, i, k, &e.masks, size, &now, Some(&was));
+            }
             cur = nxt;
         }
         cur
+    }
+
+    /// Keep what `on` holds to `masks`: outside them, `before` (or nothing).
+    /// `size`: the stored picture's, at full quality, that they are in.
+    #[allow(clippy::too_many_arguments)]
+    fn keep_to(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, i: usize, k: usize, masks: &[GpuMask], size: (f32, f32), on: &wgpu::TextureView, before: Option<&wgpu::TextureView>) {
+        const CORNERS: usize = ve_model::MASK_POINTS;
+        let masks = &masks[..masks.len().min(MASKS)];
+        let mut u = vec![0f32; MASK_BYTES as usize / 4];
+        u[..3].copy_from_slice(&[size.0, size.1, masks.len() as f32]);
+        for (s, m) in masks.iter().enumerate() {
+            let points = &m.points[..m.points.len().min(CORNERS)];
+            let mode = m.mode as u8 as f32 + if m.inverted { 4.0 } else { 0.0 };
+            u[4 + s * 4..][..4].copy_from_slice(&[points.len() as f32, m.feather.max(0.0), m.opacity.clamp(0.0, 1.0), mode]);
+            u[4 + (MASKS + s) * 4] = m.expansion;
+            // (A pixel or two over, for the edge that is always softened.)
+            let reach = m.feather.max(0.0) / 2.0 + m.expansion.max(0.0) + size.0.max(size.1) / 200.0 + 2.0;
+            let far = |k: usize, f: fn(f32, f32) -> f32, from: f32| points.iter().map(|p| p[k]).fold(from, f);
+            let edge = [far(0, f32::min, f32::INFINITY) - reach, far(1, f32::min, f32::INFINITY) - reach, far(0, f32::max, f32::NEG_INFINITY) + reach, far(1, f32::max, f32::NEG_INFINITY) + reach];
+            // (No shape at all: an empty box, never looked into.)
+            u[4 + (2 * MASKS + s) * 4..][..4].copy_from_slice(if points.len() < 3 { &[0.0; 4] } else { &edge });
+            for (n, p) in points.iter().enumerate() {
+                u[4 + 3 * MASKS * 4 + s * CORNERS * 2 + n * 2..][..2].copy_from_slice(p);
+            }
+        }
+        let slot = &mut self.slots[i];
+        while slot.masks.len() <= k {
+            slot.masks.push((uniform_buf(device, MASK_BYTES), None));
+        }
+        // Soft edges are smooth: a smaller texture holds them as well.
+        let (w, h, _) = slot.pair_key;
+        let softest = masks.iter().map(|m| m.feather).fold(f32::INFINITY, f32::min) * w as f32 / size.0.max(1.0);
+        let less = if softest >= 32.0 { 4 } else if softest >= 12.0 { 2 } else { 1 };
+        let changed = slot.masks[k].0.set(queue, &u);
+        let made = Self::target(&mut slot.masks[k].1, device, "mask", w.div_ceil(less), h.div_ceil(less), MASK_FORMAT, LAYER_USAGE);
+        if changed || made {
+            let (buf, drawn) = &self.slots[i].masks[k];
+            let bg = self.bind(device, &self.one_layout, &buf.buf, &[&self.dummy_view]);
+            let mut pass = begin(enc, &drawn.as_ref().unwrap().view, Some(wgpu::Color::BLACK));
+            pass.set_bind_group(0, &bg, &[]);
+            pass.set_pipeline(&self.mask_draw);
+            pass.draw(0..3, 0..1);
+        }
+        let drawn = &self.slots[i].masks[k].1.as_ref().unwrap().view;
+        let bg = self.bind(device, &self.decode_layout, &self.empty_buf.buf, &[before.unwrap_or(&self.dummy_view), drawn]);
+        let mut pass = begin(enc, on, None);
+        pass.set_bind_group(0, &bg, &[]);
+        pass.set_pipeline(&self.mask_keep);
+        pass.draw(0..3, 0..1);
+        if before.is_some() {
+            pass.set_pipeline(&self.mask_before);
+            pass.draw(0..3, 0..1);
+        }
     }
 
     /// `t` on the GPU.

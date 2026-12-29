@@ -48,6 +48,33 @@ fn param_values(info: &[ParamInfo], given: &[(String, Value)], space: WorkingSpa
         .collect()
 }
 
+/// `e`'s masks as they are now, on a picture `size` big that is stored
+/// `turn` degrees from upright.
+fn gpu_masks(e: &ve_render::ResolvedEffect, size: (u32, u32), turn: u16) -> Vec<ve_render::GpuMask> {
+    let get = |name: &str| e.params.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
+    let (w, h) = (size.0.max(1) as f32, size.1.max(1) as f32);
+    let (sw, sh) = if turn % 180 == 90 { (h, w) } else { (w, h) };
+    let stored = |[x, y]: [f32; 2]| {
+        let [u, v] = ve_render::turn_uv([x / w, y / h], turn);
+        [u * sw, v * sh]
+    };
+    e.masks
+        .iter()
+        .filter(|m| m.enabled)
+        .map(|m| {
+            let at = m.place(get);
+            ve_render::GpuMask {
+                points: m.outline(&at).into_iter().map(stored).collect(),
+                feather: at.feather as f32,
+                expansion: at.expansion as f32,
+                opacity: at.opacity as f32 / 100.0,
+                inverted: m.inverted,
+                mode: m.mode,
+            }
+        })
+        .collect()
+}
+
 /// What the LUT effect's shader needs besides its amount: the table's
 /// shape and domain, and the way to display colours and back.
 fn lut_values(l: &Lut, space: WorkingSpace) -> Vec<[f32; 4]> {
@@ -171,7 +198,7 @@ impl Resolver<'_> {
                             wgsl: info.wgsl.as_deref()?.into(),
                             params: param_values(&info.params, &params, self.space),
                             time: l.clip_time.as_seconds_f64() as f32,
-                            mips: info.reads_levels, table: None
+                            mips: info.reads_levels, table: None, masks: vec![]
                         })
                     }
                 };
@@ -220,27 +247,30 @@ impl Resolver<'_> {
                     time: l.clip_time.as_seconds_f64() as f32,
                     mips: info.reads_levels,
                     table,
+                    masks: gpu_masks(e, size, turn),
                 })
             })
             .collect();
+        // Opacity's masks are the clip's own.
+        let masks = l.effects.iter().find(|e| e.plugin.id == intrinsic::OPACITY).map(|e| gpu_masks(e, size, turn)).unwrap_or_default();
         let transition = l.transition.as_ref().map(|t| {
             // A transition without a picture of its own (an audio crossfade
             // put on video) dissolves.
             let info = self.registry.find(&t.plugin).filter(|i| i.wgsl.is_some()).or_else(|| self.registry.find(&intrinsic::plugin_ref(intrinsic::DISSOLVE)));
             let effect = info.map_or_else(
-                || GpuEffect { key: String::new(), wgsl: "".into(), params: vec![], time: 0.0, mips: false, table: None },
+                || GpuEffect { key: String::new(), wgsl: "".into(), params: vec![], time: 0.0, mips: false, table: None, masks: vec![] },
                 |i| GpuEffect {
                     key: format!("{}@{}", i.plugin.id, i.plugin.major_version),
                     wgsl: i.wgsl.as_deref().unwrap_or_default().into(),
                     params: param_values(&i.params, &t.params, self.space),
                     time: 0.0,
-                    mips: i.reads_levels, table: None
+                    mips: i.reads_levels, table: None, masks: vec![]
                 },
             );
             let incoming = t.incoming.as_ref().and_then(|x| self.layer(x, seq_size));
             Box::new(RenderTransition { effect, progress: t.progress as f32, incoming, self_incoming: t.self_incoming })
         });
-        Some(RenderLayer { source, size, motion, opacity, blend, effects, transition, turn })
+        Some(RenderLayer { source, size, motion, opacity, blend, effects, masks, transition, turn })
     }
 }
 
@@ -269,7 +299,7 @@ pub fn effect_shaders(project: &Project, registry: &Registry) -> Vec<GpuEffect> 
         let Some(wgsl) = info.wgsl.as_deref() else { return };
         let key = format!("{}@{}", r.id, r.major_version);
         if !out.iter().any(|e| e.key == key) {
-            out.push(GpuEffect { key, wgsl: wgsl.into(), params: vec![], time: 0.0, mips: info.reads_levels, table: None });
+            out.push(GpuEffect { key, wgsl: wgsl.into(), params: vec![], time: 0.0, mips: info.reads_levels, table: None, masks: vec![] });
         }
     };
     for seq in project.sequences.values() {

@@ -127,7 +127,7 @@ mod mixer {
         let mut params = OrdMap::new();
         params.insert("7".to_string(), Param::Constant(Value::Float(-6.0206)));
         params.insert("9".to_string(), Param::Constant(Value::Choice(0)));
-        let fx = Effect { id: EffectId::new(), plugin: PluginRef { api: PluginApi::Clap, id: "org.ve.test.gain".into(), major_version: 1 }, enabled: true, params };
+        let fx = Effect { id: EffectId::new(), plugin: PluginRef { api: PluginApi::Clap, id: "org.ve.test.gain".into(), major_version: 1 }, enabled: true, params, masks: Default::default() };
         let mut track = Track::new(TrackKind::Audio, "A1");
         track.clips.push_back(Arc::new(Clip {
             id: ClipId::new(),

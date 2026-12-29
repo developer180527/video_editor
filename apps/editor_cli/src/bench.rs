@@ -142,7 +142,7 @@ fn project(path: &Path, kind: Kind, secs: u32) -> Result<Engine, String> {
         }
         for info in chosen {
             let params: OrdMap<String, Param> = info.params.iter().map(|p| (p.id.clone(), Param::Constant(ve_engine::default_value(&p.kind, p.default)))).collect();
-            let effect = Effect { id: EffectId::new(), plugin: info.plugin.clone(), enabled: true, params };
+            let effect = Effect { id: EffectId::new(), plugin: info.plugin.clone(), enabled: true, params, masks: Default::default() };
             let index = e.snapshot().find_clip(clip).unwrap().2.effects.len();
             e.execute(Cmd::AddEffect { clip, index, effect: Arc::new(effect) }).map_err(|x| x.to_string())?;
         }
@@ -162,7 +162,7 @@ fn project(path: &Path, kind: Kind, secs: u32) -> Result<Engine, String> {
                 for (k, v) in set {
                     params.insert(k.into(), Param::Constant(v));
                 }
-                let effect = Effect { id: EffectId::new(), plugin: info.plugin.clone(), enabled: true, params };
+                let effect = Effect { id: EffectId::new(), plugin: info.plugin.clone(), enabled: true, params, masks: Default::default() };
                 let index = e.snapshot().active().unwrap().tracks[0].clips.iter().find(|c| c.id == clip).unwrap().effects.len();
                 e.execute(Cmd::AddEffect { clip, index, effect: Arc::new(effect) }).map_err(|x| x.to_string())?;
             }

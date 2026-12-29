@@ -17,6 +17,7 @@
 mod caption;
 mod ids;
 mod lut;
+mod mask;
 mod param;
 mod timing;
 mod validate;
@@ -24,6 +25,7 @@ mod validate;
 pub use caption::*;
 pub use ids::*;
 pub use lut::Lut;
+pub use mask::*;
 pub use param::*;
 pub use timing::*;
 pub use validate::{validate, ModelError};
@@ -41,7 +43,8 @@ use ve_time::{Rate, Time, TimeRange};
 /// 4: caption tracks. (A schema-3 file reads as is.)
 /// 5: fonts for captions. (A schema-4 file reads as is.)
 /// 6: colour tables (LUTs). (A schema-5 file reads as is.)
-pub const SCHEMA_VERSION: u32 = 6;
+/// 7: masks on effects. (A schema-6 file reads as is.)
+pub const SCHEMA_VERSION: u32 = 7;
 
 /// A read-only view of the document, shared across threads.
 pub type Snapshot = Arc<Project>;
@@ -677,8 +680,12 @@ pub struct Effect {
     pub id: EffectId,
     pub plugin: PluginRef,
     pub enabled: bool,
-    /// Keyed by the plugin's parameter id.
+    /// Keyed by the plugin's parameter id; masks' numbers too
+    /// ([`Mask::param`]).
     pub params: OrdMap<String, Param>,
+    /// Keep the effect to part of the picture (on Opacity: the clip itself).
+    #[serde(default, skip_serializing_if = "Vector::is_empty")]
+    pub masks: Vector<Arc<Mask>>,
 }
 
 #[cfg(test)]

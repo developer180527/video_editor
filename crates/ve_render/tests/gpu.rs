@@ -134,7 +134,7 @@ fn plugin_wgsl_runs_as_an_effect() {
     let name = lib.name().to_string();
     let fx = ve_plugin_host::native::load(Arc::from(lib), Some(&name)).unwrap().remove(0);
     let mut l = layer(gray(64, 36, 16), 100.0, 1.0); // black…
-    l.effects.push(GpuEffect { key: fx.plugin.id.clone(), wgsl: fx.wgsl.unwrap().into(), params: vec![[1.0, 0.0, 0.0, 0.0]], time: 0.0, mips: true, table: None });
+    l.effects.push(GpuEffect { key: fx.plugin.id.clone(), wgsl: fx.wgsl.unwrap().into(), params: vec![[1.0, 0.0, 0.0, 0.0]], time: 0.0, mips: true, table: None, masks: vec![] });
     let mut c = Compositor::new(&device);
     c.render(&device, &queue, &plan(64, 36), &[l], (64, 36), WorkingSpace::LinearRec709);
     assert!(c.errors.is_empty(), "{:?}", c.errors);
@@ -333,7 +333,7 @@ fn the_grade_effect_compiles_and_grades() {
             params[index(id)][0] = *v;
         }
         let mut l = layer(gray(64, 36, 126), 100.0, 1.0);
-        l.effects.push(GpuEffect { key: "grade".into(), wgsl: info.wgsl.clone().unwrap().into(), params, time: 0.0, mips: true, table: None });
+        l.effects.push(GpuEffect { key: "grade".into(), wgsl: info.wgsl.clone().unwrap().into(), params, time: 0.0, mips: true, table: None, masks: vec![] });
         let mut c = Compositor::new(&device);
         c.render(&device, &queue, &plan(64, 36), &[l], (64, 36), WorkingSpace::AcesCg);
         assert!(c.errors.is_empty(), "{:?}", c.errors);
@@ -418,7 +418,7 @@ fn a_picked_colour_comes_back_unchanged() {
     for space in [WorkingSpace::AcesCg, WorkingSpace::LinearRec709] {
         for (picked, expect) in [([0.5, 0.5, 0.5, 1.0], [128, 128, 128]), ([0.8, 0.3, 0.1, 1.0], [204, 77, 26])] {
             let mut l = layer(gray(64, 36, 16), 100.0, 1.0);
-            l.effects.push(GpuEffect { key: "fill".into(), wgsl: fill.into(), params: vec![display_color_to_working(picked, space)], time: 0.0, mips: true, table: None });
+            l.effects.push(GpuEffect { key: "fill".into(), wgsl: fill.into(), params: vec![display_color_to_working(picked, space)], time: 0.0, mips: true, table: None, masks: vec![] });
             let mut c = Compositor::new(&device);
             c.render(&device, &queue, &plan(64, 36), &[l], (64, 36), space);
             assert!(c.errors.is_empty(), "{:?}", c.errors);
@@ -452,7 +452,7 @@ fn halves(w: u32, h: u32) -> Arc<VideoFrame> {
 
 fn probe(key: &str, body: &str) -> GpuEffect {
     let wgsl = format!("@fragment\nfn effect(i: EffectIn) -> @location(0) vec4<f32> {{\n    {body}\n}}\n");
-    GpuEffect { key: key.into(), wgsl: wgsl.into(), params: vec![], time: 0.0, mips: true, table: None }
+    GpuEffect { key: key.into(), wgsl: wgsl.into(), params: vec![], time: 0.0, mips: true, table: None, masks: vec![] }
 }
 
 /// `scale` is texels per full-quality pixel of the picture being drawn.
@@ -612,7 +612,7 @@ fn adjustment_layers_fade_in() {
     let dissolve = ve_plugin_host::intrinsic::all().into_iter().find(|i| i.plugin.id == ve_plugin_host::intrinsic::DISSOLVE).unwrap();
     let mut c = Compositor::new(&device);
     let mut at = |progress: f32, self_incoming: bool| {
-        let effect = GpuEffect { key: "dissolve".into(), wgsl: dissolve.wgsl.clone().unwrap().into(), params: vec![], time: 0.0, mips: false, table: None };
+        let effect = GpuEffect { key: "dissolve".into(), wgsl: dissolve.wgsl.clone().unwrap().into(), params: vec![], time: 0.0, mips: false, table: None, masks: vec![] };
         let fading = RenderLayer { transition: Some(Box::new(RenderTransition { effect, progress, incoming: None, self_incoming })), ..adjustment(vec![double()]) };
         c.render(&device, &queue, &plan(64, 36), &[layer(gray(64, 36, 100), 100.0, 1.0), fading], (64, 36), WorkingSpace::LinearRec709);
         assert!(c.errors.is_empty(), "{:?}", c.errors);
@@ -621,4 +621,92 @@ fn adjustment_layers_fade_in() {
     let (none, half, all) = (at(0.0, true), at(0.5, true), at(1.0, true));
     assert!((all / none - 2f32.powf(1.0 / 2.4)).abs() < 0.02 && (half / none - 1.5f32.powf(1.0 / 2.4)).abs() < 0.02, "{none} {half} {all}");
     assert!((at(0.25, false) / none - 1.75f32.powf(1.0 / 2.4)).abs() < 0.02, "and out again");
+}
+
+fn shape(points: &[[f32; 2]]) -> GpuMask {
+    GpuMask { points: points.to_vec(), feather: 0.0, expansion: 0.0, opacity: 1.0, inverted: false, mode: ve_model::MaskMode::Add }
+}
+
+fn rect(x0: f32, y0: f32, x1: f32, y1: f32) -> GpuMask {
+    shape(&[[x0, y0], [x1, y0], [x1, y1], [x0, y1]])
+}
+
+/// Masks keep an effect to their shapes — feathered, inverted, joined, part
+/// opaque — and the rest of the picture stays exactly as it was.
+#[test]
+fn masks_keep_effects_to_their_shapes() {
+    use ve_model::MaskMode::*;
+    let Some((device, queue)) = gpu() else { return eprintln!("skipped: no GPU") };
+    let mut c = Compositor::new(&device);
+    let mut shot = |layers: &[RenderLayer]| {
+        c.render(&device, &queue, &plan(64, 36), layers, (64, 36), WorkingSpace::LinearRec709);
+        assert!(c.errors.is_empty(), "{:?}", c.errors);
+        c.read_output(&device, &queue).unwrap()
+    };
+    let under = || layer(gray(64, 36, 100), 100.0, 1.0);
+    let base = px(&shot(&[under()]), 32, 18)[1] as f32;
+    // The light at (x, y), as a multiple of the clip's.
+    let light = |img: &(u32, u32, Vec<u8>), x: u32, y: u32| (px(img, x, y)[1] as f32 / base).powf(2.4);
+    let near = |a: f32, b: f32| assert!((a - b).abs() < 0.05, "{a}, wanted {b}");
+    let with = |masks: Vec<GpuMask>| RenderLayer { effects: vec![GpuEffect { masks, ..double() }], ..under() };
+
+    let img = shot(&[with(vec![rect(10.0, 10.0, 30.0, 26.0)])]);
+    near(light(&img, 20, 18), 2.0);
+    near(light(&img, 40, 18), 1.0);
+    near(light(&img, 20, 5), 1.0);
+    let img = shot(&[with(vec![GpuMask { inverted: true, ..rect(10.0, 10.0, 30.0, 26.0) }])]);
+    near(light(&img, 20, 18), 1.0);
+    near(light(&img, 40, 18), 2.0);
+    near(light(&shot(&[with(vec![GpuMask { opacity: 0.5, ..rect(10.0, 10.0, 30.0, 26.0) }])]), 20, 18), 1.5);
+    // Feathered: half-way at the edge, all of it well inside.
+    let img = shot(&[with(vec![GpuMask { feather: 16.0, ..rect(32.0, -100.0, 200.0, 100.0) }])]);
+    let across: Vec<f32> = (20..46).map(|x| light(&img, x, 18)).collect();
+    assert!(across.windows(2).all(|w| w[1] >= w[0] - 0.02), "{across:?}");
+    near((light(&img, 31, 18) + light(&img, 32, 18)) / 2.0, 1.5);
+    near(light(&img, 22, 18), 1.0);
+    near(light(&img, 42, 18), 2.0);
+    // Grown by 5.
+    near(light(&shot(&[with(vec![GpuMask { expansion: 5.0, ..rect(10.0, 10.0, 30.0, 26.0) }])]), 33, 18), 2.0);
+    // Two joined, one taken from another, and only where both are.
+    let (a, b) = (rect(5.0, 5.0, 30.0, 30.0), rect(20.0, 5.0, 50.0, 30.0));
+    let at = |img: &(u32, u32, Vec<u8>)| [10, 25, 40, 60].map(|x| (light(img, x, 18) * 10.0).round() / 10.0);
+    assert_eq!(at(&shot(&[with(vec![a.clone(), b.clone()])])), [2.0, 2.0, 2.0, 1.0]);
+    assert_eq!(at(&shot(&[with(vec![a.clone(), GpuMask { mode: Subtract, ..b.clone() }])])), [2.0, 1.0, 1.0, 1.0]);
+    assert_eq!(at(&shot(&[with(vec![a.clone(), GpuMask { mode: Intersect, ..b.clone() }])])), [1.0, 2.0, 1.0, 1.0]);
+    // A hollow shape (its notch is outside it).
+    let l = shape(&[[5.0, 5.0], [55.0, 5.0], [55.0, 30.0], [30.0, 10.0], [5.0, 30.0]]);
+    let img = shot(&[with(vec![l])]);
+    near(light(&img, 30, 7), 2.0);
+    near(light(&img, 30, 22), 1.0);
+    // Each effect has its own, and an unmasked one after is everywhere.
+    let mut two = with(vec![a.clone()]);
+    two.effects.push(double());
+    let img = shot(&[two]);
+    near(light(&img, 10, 18), 4.0);
+    near(light(&img, 60, 18), 2.0);
+
+    // The layer's own mask cuts it out: what is under it shows.
+    let white = RenderLayer { masks: vec![a.clone()], ..layer(gray(64, 36, 235), 100.0, 1.0) };
+    let img = shot(&[under(), white]);
+    assert_eq!(px(&img, 10, 18)[1], 255);
+    near(light(&img, 60, 18), 1.0);
+    // On an adjustment layer, both its effects' and its own.
+    let img = shot(&[under(), adjustment(vec![GpuEffect { masks: vec![a.clone()], ..double() }])]);
+    assert_eq!(at(&img), [2.0, 2.0, 1.0, 1.0]);
+    let img = shot(&[under(), RenderLayer { masks: vec![a], ..adjustment(vec![double()]) }]);
+    assert_eq!(at(&img), [2.0, 2.0, 1.0, 1.0]);
+}
+
+/// A mask is in the picture at full quality: shown small, it covers the
+/// same part.
+#[test]
+fn masks_cover_the_same_at_any_size() {
+    let Some((device, queue)) = gpu() else { return eprintln!("skipped: no GPU") };
+    let mut c = Compositor::new(&device);
+    let big = layer(gray(640, 360, 100), 10.0, 1.0);
+    let l = RenderLayer { effects: vec![GpuEffect { masks: vec![rect(0.0, 0.0, 320.0, 360.0)], ..double() }], ..big };
+    c.render(&device, &queue, &plan(64, 36), &[l], (64, 36), WorkingSpace::LinearRec709);
+    let img = c.read_output(&device, &queue).unwrap();
+    assert!(px(&img, 28, 18)[1] > px(&img, 36, 18)[1] + 20, "{:?} {:?}", px(&img, 28, 18), px(&img, 36, 18));
+    assert_eq!(px(&img, 2, 2), px(&img, 28, 18));
 }

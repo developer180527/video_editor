@@ -477,7 +477,7 @@ pub fn add_effect(app: &mut EditorUi, clip: ClipId, plugin: &PluginRef) {
         return;
     }
     let params = info.params.iter().map(|p| (p.id.clone(), Param::Constant(ve_engine::default_value(&p.kind, p.default)))).collect();
-    let effect = Effect { id: EffectId::new(), plugin: plugin.clone(), enabled: true, params };
+    let effect = Effect { id: EffectId::new(), plugin: plugin.clone(), enabled: true, params, masks: Default::default() };
     let index = c.effects.len();
     app.run(Command::AddEffect { clip, index, effect: Arc::new(effect) });
 }

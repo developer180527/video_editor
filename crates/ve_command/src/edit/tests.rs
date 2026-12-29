@@ -196,7 +196,7 @@ fn keyed(f: &F, start: i64) -> Arc<Clip> {
     let mut params = OrdMap::new();
     params.insert("opacity".to_string(), Param::Animated(vec![key(2, 0.0), key(6, 100.0)]));
     let plugin = PluginRef { api: PluginApi::Builtin, id: "ve.opacity".into(), major_version: 1 };
-    c.effects.push_back(Arc::new(Effect { id: EffectId::new(), plugin, enabled: true, params }));
+    c.effects.push_back(Arc::new(Effect { id: EffectId::new(), plugin, enabled: true, params, masks: Default::default() }));
     Arc::new(c)
 }
 

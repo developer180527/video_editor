@@ -167,6 +167,17 @@ fn tree(ui: &mut Ui, app: &mut EditorUi, clip: &Arc<Clip>, video: bool) {
             for p in &info.params {
                 seek = seek.or(param_row(ui, app, clip, e, p, clip_time, span));
             }
+            if crate::masks::maskable(e, Some(info)) {
+                let (_, s) = row(ui, ("mask-add", e.id), 22.0, |ui| crate::masks::add_row(ui, app, clip, e), |ui| lane(ui, span, None));
+                seek = seek.or(s);
+                for (i, m) in e.masks.iter().enumerate() {
+                    let (_, s) = row(ui, ("mask", m.id), 22.0, |ui| crate::masks::mask_row(ui, app, clip, e, i, m), |ui| lane(ui, span, None));
+                    seek = seek.or(s);
+                    for p in crate::masks::params(m) {
+                        seek = seek.or(param_row(ui, app, clip, e, &p, clip_time, span));
+                    }
+                }
+            }
         }
     });
     if let Some(t) = seek {
@@ -519,6 +530,11 @@ fn default_for(app: &EditorUi, clip: &Clip, p: &ParamInfo) -> Value {
         "anchor" => {
             let (w, h) = src.map(|v| (v.display_width() as f64, v.display_height() as f64)).unwrap_or((fmt.width as f64, fmt.height as f64));
             [w / 2.0, h / 2.0, 0.0, 0.0]
+        }
+        // A mask goes back to the middle, half the picture's height.
+        id if id.starts_with("mask/") && (id.ends_with("/center") || id.ends_with("/size")) => {
+            let (w, h) = src.map(|v| (v.display_width() as f64, v.display_height() as f64)).unwrap_or((fmt.width as f64, fmt.height as f64));
+            if id.ends_with("/center") { [w / 2.0, h / 2.0, 0.0, 0.0] } else { [h / 2.0, h / 2.0, 0.0, 0.0] }
         }
         _ => p.default,
     };

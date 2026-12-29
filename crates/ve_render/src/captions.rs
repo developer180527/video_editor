@@ -53,7 +53,7 @@ fn layer(track: &Track, t: Time, size: (u32, u32)) -> Option<Layer> {
         source: ClipSource::Generator { plugin: plugin.clone() },
         source_time: Time::ZERO,
         clip_time: t - c.timeline_start,
-        effects: vec![ResolvedEffect { plugin, params: caption_params(text, *place, settings, size) }],
+        effects: vec![ResolvedEffect { plugin, params: caption_params(text, *place, settings, size), masks: Default::default() }],
         transition: None,
     })
 }

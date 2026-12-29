@@ -15,7 +15,7 @@ pub mod generate;
 pub mod scopes;
 
 pub use captions::caption_params;
-pub use compositor::{display_color_to_working, quad, turn_uv, yuv_levels, Blend, Compositor, EffectPipelines, LayerSource, NestedLayers, Readback, RenderTransition, DEEP_FORMAT, GpuEffect, Table, lut_matrices, Motion, RenderLayer, TextureImporter, WorkingSpace, DISPLAY_FORMAT, WORKING_FORMAT};
+pub use compositor::{display_color_to_working, quad, turn_uv, yuv_levels, Blend, Compositor, EffectPipelines, LayerSource, NestedLayers, Readback, RenderTransition, DEEP_FORMAT, GpuEffect, GpuMask, Table, lut_matrices, Motion, RenderLayer, TextureImporter, WorkingSpace, DISPLAY_FORMAT, WORKING_FORMAT};
 
 use std::sync::Arc;
 use ve_model::*;
@@ -39,6 +39,7 @@ impl Quality {
 pub struct ResolvedEffect {
     pub plugin: PluginRef,
     pub params: Vec<(String, Value)>,
+    pub masks: Vector<Arc<Mask>>,
 }
 
 /// One visible picture, bottom to top.
@@ -133,6 +134,12 @@ impl Layer {
     }
 }
 
+/// Where Motion puts `clip`'s picture (`src` big) in its sequence (`seq` big)
+/// at `t` into the clip.
+pub fn motion_at(clip: &Arc<Clip>, t: Time, seq: (u32, u32), src: (u32, u32)) -> Motion {
+    layer(&Track::new(TrackKind::Video, ""), clip, clip.timeline_start + t).motion(seq, src)
+}
+
 /// What the sequence shows at `t`: its video tracks, bottom to top, then
 /// the captions over them.
 pub fn evaluate(seq: &Sequence, t: Time, quality: Quality) -> FramePlan {
@@ -191,6 +198,7 @@ fn layer(track: &Track, c: &Arc<Clip>, t: Time) -> Layer {
             .map(|e| ResolvedEffect {
                 plugin: e.plugin.clone(),
                 params: e.params.iter().map(|(k, p)| (k.clone(), p.value_at(clip_time))).collect(),
+                masks: e.masks.clone(),
             })
             .collect(),
         transition: None,

@@ -562,7 +562,7 @@ impl Engine {
             Some(effect) => Command::SetEffectParam { clip, effect, param: "lut".into(), value: Some(value) },
             None => {
                 let params = [("lut".to_string(), value), ("intensity".to_string(), Param::Constant(Value::Float(100.0)))].into_iter().collect();
-                Command::AddEffect { clip, index, effect: Arc::new(Effect { id: EffectId::new(), plugin: intrinsic::plugin_ref(intrinsic::LUT), enabled: true, params }) }
+                Command::AddEffect { clip, index, effect: Arc::new(Effect { id: EffectId::new(), plugin: intrinsic::plugin_ref(intrinsic::LUT), enabled: true, params, masks: Default::default() }) }
             }
         });
         self.execute(Command::Batch { label: format!("LUT {name}"), commands })?;

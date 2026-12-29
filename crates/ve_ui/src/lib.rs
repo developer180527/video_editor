@@ -18,6 +18,7 @@ mod bands;
 mod captions_panel;
 mod graph;
 mod jobs_panel;
+mod masks;
 mod keys;
 mod graphics;
 mod icon_shapes;
@@ -46,6 +47,7 @@ use ve_time::{Rate, Time, Timecode};
 
 pub use dock::Tab;
 pub use features::Dialog;
+pub use masks::MaskFocus;
 pub use menu::{Action, Entry, Menu, MenuItem};
 pub use timeline::Hit;
 pub use ui_font::ui_font;
@@ -215,6 +217,8 @@ pub struct View {
     /// A selected transition: the clip that owns it, and which edge.
     pub selected_transition: Option<(ClipId, ve_engine::Edge)>,
     pub selected_marker: Option<MarkerId>,
+    /// The mask shown on the Program monitor, or being drawn there.
+    pub mask: Option<masks::MaskFocus>,
     /// A transition's duration, in frames, while it is being dragged.
     pub transition_frames: Option<f32>,
     /// The timeline's open context menu: what it was opened on, and where.
@@ -340,6 +344,8 @@ pub struct EditorUi {
     pub(crate) graphics_wanted: bool,
     /// Template pictures, by template index.
     pub(crate) template_tex: Vec<Option<(wgpu::Texture, TextureId)>>,
+    /// What a drag of the mask on the monitor holds.
+    pub(crate) mask_drag: Option<masks::MaskDrag>,
     /// A panel to bring forward (or open) once the panels are drawn: while
     /// they are, the dock is lent out and changes to it would be lost.
     pub(crate) wanted_tab: Option<Tab>,
@@ -410,6 +416,7 @@ impl EditorUi {
                 dialog,
                 selected_transition: None,
                 selected_marker: None,
+                mask: None,
                 transition_frames: None,
                 transition_gesture: None,
                 timeline_menu: None,
@@ -478,6 +485,7 @@ impl EditorUi {
             monitor_rect: None,
             graphics_wanted: false,
             template_tex: Vec::new(),
+            mask_drag: None,
             wanted_tab: None,
             export_captions: 0,
             caption_text: None,

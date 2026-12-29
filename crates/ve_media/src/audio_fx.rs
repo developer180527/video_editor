@@ -408,7 +408,7 @@ mod tests {
 
     fn effect(id: &str, params: &[(&str, f64)]) -> Effect {
         let params = params.iter().map(|(k, v)| (k.to_string(), Param::Constant(Value::Float(*v)))).collect();
-        Effect { id: EffectId::new(), plugin: PluginRef { api: PluginApi::Builtin, id: id.into(), major_version: 1 }, enabled: true, params }
+        Effect { id: EffectId::new(), plugin: PluginRef { api: PluginApi::Builtin, id: id.into(), major_version: 1 }, enabled: true, params, masks: Default::default() }
     }
 
     fn test_clip() -> Clip {

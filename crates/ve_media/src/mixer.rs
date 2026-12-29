@@ -533,7 +533,7 @@ mod tests {
             timeline_start: Time::ZERO,
             enabled: true,
             link: None,
-            effects: [Arc::new(Effect { id: EffectId::new(), plugin, enabled: true, params })].into_iter().collect(),
+            effects: [Arc::new(Effect { id: EffectId::new(), plugin, enabled: true, params, masks: Default::default() })].into_iter().collect(),
             retime: Default::default(),
             transition_in: None,
             transition_out: None,
@@ -572,7 +572,7 @@ mod tests {
         let effect = |id: &str, k: &str, v: Value| {
             let mut params = OrdMap::new();
             params.insert(k.to_string(), Param::Constant(v));
-            Arc::new(Effect { id: EffectId::new(), plugin: PluginRef { api: PluginApi::Builtin, id: id.into(), major_version: 1 }, enabled: true, params })
+            Arc::new(Effect { id: EffectId::new(), plugin: PluginRef { api: PluginApi::Builtin, id: id.into(), major_version: 1 }, enabled: true, params, masks: Default::default() })
         };
         let clip = Arc::make_mut(&mut Arc::make_mut(&mut seq.tracks[0]).clips[0]);
         clip.effects.push_front(effect(crate::audio_fx::GAIN, "gain", Value::Float(-6.0206)));

@@ -58,7 +58,7 @@ impl EditorUi {
                 let Some(info) = self.st.plugins.find(&intrinsic::plugin_ref(intrinsic::GRADE)).cloned() else { return };
                 let params = info.params.iter().map(|p| (p.id.clone(), Param::Constant(ve_engine::default_value(&p.kind, p.default)))).collect();
                 let id = EffectId::new();
-                let effect = Effect { id, plugin: info.plugin.clone(), enabled: true, params };
+                let effect = Effect { id, plugin: info.plugin.clone(), enabled: true, params, masks: Default::default() };
                 let index = clip.effects.len();
                 self.engine.execute_merging(Command::AddEffect { clip: clip.id, index, effect: Arc::new(effect) }, gesture);
                 self.pending_grade = Some((clip.id, id));

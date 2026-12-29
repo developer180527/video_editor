@@ -55,7 +55,12 @@ fn picture(ui: &mut Ui, app: &mut EditorUi) {
     let typing = app.view.tool == crate::Tool::Type;
     let over_title = bounds.is_some_and(|b| inside(r.mouse_pos, b));
 
-    if r.pressed {
+    // A mask in hand has the monitor to itself.
+    let mask = crate::masks::on_monitor(ui, app, &r, scale, &to_seq);
+    let title = title.filter(|_| mask.is_none());
+    let over_title = over_title && mask.is_none();
+
+    if r.pressed && mask.is_none() {
         app.drag_gesture = app.next_gesture();
     }
     // Drag a title by its body (it is selected by the press).
@@ -69,7 +74,7 @@ fn picture(ui: &mut Ui, app: &mut EditorUi) {
             app.set_title_param(c, "position", ve_model::Value::Vec2(at), Some(app.drag_gesture));
         }
     }
-    if r.clicked && app.drag_start.is_none() {
+    if r.clicked && app.drag_start.is_none() && mask.is_none() {
         match (typing, over_title, &title) {
             // The Type tool on a title selects it to edit; elsewhere, a new title there.
             (true, true, Some(c)) => {
@@ -86,7 +91,7 @@ fn picture(ui: &mut Ui, app: &mut EditorUi) {
         }
     }
     if r.hovered {
-        ui.cursor = if typing && !over_title { Cursor::Text } else if over_title { Cursor::Grab } else { Cursor::Default };
+        ui.cursor = if let Some(m) = &mask { m.cursor.unwrap_or(Cursor::Default) } else if typing && !over_title { Cursor::Text } else if over_title { Cursor::Grab } else { Cursor::Default };
     }
 
     let tex = app.monitor;
@@ -99,7 +104,7 @@ fn picture(ui: &mut Ui, app: &mut EditorUi) {
     });
     let faint = ui.theme.palette.text_faint;
     let accent = ui.theme.palette.accent;
-    let outline = bounds.filter(|_| selected || typing);
+    let outline = bounds.filter(|_| (selected || typing) && mask.is_none());
     // A voice-over in progress: REC, its length, and the input level.
     let rec = app.engine.recording().map(|s| {
         let secs = s.elapsed.as_seconds_f64() as u64;
@@ -123,6 +128,19 @@ fn picture(ui: &mut Ui, app: &mut EditorUi) {
             for (x, y) in [(r.x, r.y), (r.right(), r.y), (r.x, r.bottom()), (r.right(), r.bottom())] {
                 p.rect(Rect::new(x - 3.0, y - 3.0, 6.0, 6.0), Color::WHITE, 0.0);
                 p.rect_bordered(Rect::new(x - 3.0, y - 3.0, 6.0, 6.0), Color::TRANSPARENT, 0.0, 1.0, accent);
+            }
+        }
+        // The mask in hand: its outline over a dark edge, and its handles.
+        if let Some(m) = &mask {
+            let at = |q: [f32; 2]| Vec2::new(f.x + q[0] * scale, f.y + q[1] * scale);
+            for (w, c) in [(3.0, Color::rgba(0.0, 0.0, 0.0, 0.5)), (1.5, Color::hex(0xf5c542))] {
+                for [a, b] in &m.lines {
+                    p.line(at(*a), at(*b), w, c);
+                }
+            }
+            for k in &m.knobs {
+                let q = at(*k);
+                p.rect_bordered(Rect::new(q.x - 4.0, q.y - 4.0, 8.0, 8.0), Color::WHITE, 2.0, 1.0, Color::BLACK);
             }
         }
         if catching_up {
