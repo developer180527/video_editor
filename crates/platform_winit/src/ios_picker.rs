@@ -29,8 +29,8 @@ fn finish(paths: Vec<PathBuf>) {
         // Projects beside the app's own (a later Save goes to the same
         // file); media in a folder of its own.
         let dir = if matches!(d, FileDialog::OpenProject) { docs } else { docs.join("Media") };
-        // (Fonts are copied into the app's data by the engine.)
-        let paths = if d == FileDialog::OpenFonts { paths } else { paths.iter().map(|p| crate::inbox::keep(p, &dir)).collect() };
+        // (Fonts and LUTs are copied into the app's data by the engine.)
+        let paths = if matches!(d, FileDialog::OpenFonts | FileDialog::OpenLuts) { paths } else { paths.iter().map(|p| crate::inbox::keep(p, &dir)).collect() };
         let _ = proxy.send_event(UserEvent::Picked(d, paths));
     }
 }
@@ -118,6 +118,7 @@ pub fn present(window: &Window, d: FileDialog, proxy: EventLoopProxy<UserEvent>)
             known.into_iter().chain(["srt", "vtt"].into_iter().flat_map(types_of)).collect()
         }
         FileDialog::OpenFonts => vec!["public.font".into()],
+        FileDialog::OpenLuts => types_of("cube"),
         _ => vec!["public.data".into()],
     };
     let Ok(handle) = window.window_handle() else { return };
@@ -136,7 +137,7 @@ pub fn present(window: &Window, d: FileDialog, proxy: EventLoopProxy<UserEvent>)
         let picker: *mut AnyObject = msg_send![class!(UIDocumentPickerViewController), alloc];
         // UIDocumentPickerModeImport = 0: iOS copies the files into our sandbox.
         let picker: *mut AnyObject = msg_send![picker, initWithDocumentTypes: arr, inMode: 0usize];
-        let _: () = msg_send![picker, setAllowsMultipleSelection: Bool::new(matches!(d, FileDialog::OpenMedia | FileDialog::OpenFonts))];
+        let _: () = msg_send![picker, setAllowsMultipleSelection: Bool::new(matches!(d, FileDialog::OpenMedia | FileDialog::OpenFonts | FileDialog::OpenLuts))];
         // The delegate lives for the app's lifetime: one per picker shown is a few bytes.
         let delegate: *mut AnyObject = msg_send![delegate_class(), new];
         let _: () = msg_send![picker, setDelegate: delegate];

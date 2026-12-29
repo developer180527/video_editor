@@ -133,6 +133,8 @@ pub(crate) fn panel(ui: &mut Ui, app: &mut EditorUi) {
         }
     }
 
+    look(ui, app, &clip);
+
     ui.section("Color Wheels");
     ui.container(Layout::row().width(Size::Grow(1.0)).height(Size::Fixed(176.0)).gap(10.0), Frame::none(), |ui| {
         for (id, level, label) in [("lift", "lift_level", "Shadows"), ("gamma", "gamma_level", "Midtones"), ("gain", "gain_level", "Highlights")] {
@@ -151,6 +153,44 @@ pub(crate) fn panel(ui: &mut Ui, app: &mut EditorUi) {
     });
     ui.space(6.0);
     ui.text_with("Drag to adjust; double-click a control to reset it.", t.metrics.font_size_small, t.palette.text_faint);
+}
+
+/// The clip's look: a colour table from a file, and how much of it.
+fn look(ui: &mut Ui, app: &mut EditorUi, clip: &Clip) {
+    ui.section("Look (LUT)");
+    let effect = clip.effects.iter().find(|e| e.plugin.id == intrinsic::LUT).cloned();
+    let current = effect.as_ref().and_then(|e| match e.params.get("lut") {
+        Some(Param::Constant(Value::Text(k))) => app.snap().luts.get(k).map(|l| l.name.clone()),
+        _ => None,
+    });
+    let library = app.st.luts.clone();
+    // The clip's own first, should this device not have it as a file.
+    let mut names: Vec<&str> = vec!["None"];
+    names.extend(current.as_deref().filter(|c| !library.iter().any(|n| n == c)));
+    names.extend(library.iter().map(String::as_str));
+    let mut i = current.as_deref().and_then(|c| names.iter().position(|n| *n == c)).unwrap_or(0);
+    let before = i;
+    ui.container(Layout::row().width(Size::Grow(1.0)).height(Size::Fixed(24.0)).gap(8.0).align(Align::Start, Align::Center), Frame::none(), |ui| {
+        ui.container(Layout::row().width(Size::Grow(1.0)).height(Size::Fixed(20.0)), Frame::none(), |ui| {
+            ui.combo("lut", &mut i, &names);
+        });
+        if ui.button("Add LUT Files…").clicked {
+            app.requests.push(crate::HostRequest::AddLuts);
+        }
+    });
+    if i != before {
+        let name = names.get(i).filter(|_| i > 0).map(|n| n.to_string());
+        app.engine.set_clip_lut(clip.id, name);
+    }
+    if let (Some(e), Some(_)) = (effect, &current) {
+        let t = (app.playhead - clip.timeline_start).clamp_to(Time::ZERO, clip.source_range.duration);
+        let stored = e.params.get("intensity").cloned().unwrap_or(Param::Constant(Value::Float(100.0)));
+        let Value::Float(v) = stored.value_at(t) else { return };
+        if let Some((new, gesture)) = slider(ui, app, "lut-intensity", "Intensity", v as f32, 0.0, 100.0, 100.0, Track::Plain) {
+            let value = Some(set_at(&stored, t, Value::Float(new as f64)));
+            app.engine.execute_merging(Command::SetEffectParam { clip: clip.id, effect: e.id, param: "intensity".into(), value }, gesture);
+        }
+    }
 }
 
 /// A labelled slider. Returns the new value and the drag's gesture while it

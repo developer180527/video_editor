@@ -16,12 +16,14 @@
 
 mod caption;
 mod ids;
+mod lut;
 mod param;
 mod timing;
 mod validate;
 
 pub use caption::*;
 pub use ids::*;
+pub use lut::Lut;
 pub use param::*;
 pub use timing::*;
 pub use validate::{validate, ModelError};
@@ -38,7 +40,8 @@ use ve_time::{Rate, Time, TimeRange};
 ///    (All new fields have defaults: a schema-2 file reads as is.)
 /// 4: caption tracks. (A schema-3 file reads as is.)
 /// 5: fonts for captions. (A schema-4 file reads as is.)
-pub const SCHEMA_VERSION: u32 = 5;
+/// 6: colour tables (LUTs). (A schema-5 file reads as is.)
+pub const SCHEMA_VERSION: u32 = 6;
 
 /// A read-only view of the document, shared across threads.
 pub type Snapshot = Arc<Project>;
@@ -51,6 +54,9 @@ pub struct Project {
     pub sequences: OrdMap<SequenceId, Arc<Sequence>>,
     /// The sequence the editor opens on.
     pub active_sequence: Option<SequenceId>,
+    /// The colour tables its LUT effects use, by [`Lut::key`].
+    #[serde(default, skip_serializing_if = "OrdMap::is_empty")]
+    pub luts: OrdMap<String, Arc<Lut>>,
 }
 
 impl Project {
@@ -61,6 +67,7 @@ impl Project {
             assets: OrdMap::new(),
             sequences: OrdMap::new(),
             active_sequence: None,
+            luts: OrdMap::new(),
         }
     }
 

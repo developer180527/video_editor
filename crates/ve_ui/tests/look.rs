@@ -1302,3 +1302,48 @@ fn fonts_are_chosen_and_other_scripts_read() {
     app.engine.undo();
     wait(&app.engine, |_| font(&app).is_empty());
 }
+
+/// New Adjustment Layer: over the selected clips and above all that is
+/// there; else over the marked range; one undo step each.
+#[test]
+fn adjustment_layers_and_looks() {
+    let mut app = editor();
+    let mut ui = Ui::new(ve_ui::theme(), FONT).expect("font");
+    for _ in 0..4 {
+        frame(&mut ui, &mut app);
+    }
+    let layers = |app: &EditorUi| -> Vec<(String, f64, f64, ClipId)> {
+        let seq = app.engine.snapshot().active().unwrap().clone();
+        let is = |c: &Clip| matches!(&c.source, ClipSource::Generator { plugin } if plugin.id == ve_engine::intrinsic::ADJUSTMENT);
+        let secs = |t: Time| t.as_seconds_f64();
+        seq.tracks.iter().flat_map(|t| t.clips.iter().filter(|c| is(c)).map(|c| (t.name.clone(), secs(c.timeline_start), secs(c.timeline_range().end()), c.id))).collect()
+    };
+    // The first two clips of V1 (0 s to 8 s): V2 is busy there, so V3.
+    app.view.selection = vec![clip_on(&app, 0, 0).id, clip_on(&app, 0, 1).id];
+    app.perform(&ve_ui::Action::NewAdjustmentLayer);
+    wait(&app.engine, |_| layers(&app).len() == 1);
+    assert_eq!((layers(&app)[0].0.as_str(), layers(&app)[0].1, layers(&app)[0].2), ("V3", 0.0, 8.0));
+    app.engine.undo();
+    wait(&app.engine, |c| c.snapshot().active().unwrap().tracks.len() == 4);
+    // Nothing selected: the marks, 1 s to 12 s.
+    app.view.selection.clear();
+    frame(&mut ui, &mut app);
+    app.perform(&ve_ui::Action::NewAdjustmentLayer);
+    wait(&app.engine, |_| layers(&app).len() == 1);
+    assert_eq!((layers(&app)[0].1, layers(&app)[0].2), (1.0, 12.0));
+
+    // A look for it, chosen by name.
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("look-luts");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("Golden Hour.cube"), "LUT_1D_SIZE 2\n0 0 0\n1 0.9 0.7\n").unwrap();
+    app.engine.import(vec![dir.join("Golden Hour.cube").to_string_lossy().into_owned()]);
+    wait(&app.engine, |c| c.published().luts.iter().any(|n| n == "Golden Hour"));
+    let id = layers(&app)[0].3;
+    app.engine.set_clip_lut(id, Some("Golden Hour".into()));
+    wait(&app.engine, |c| c.snapshot().luts.len() == 1);
+    render(&mut app, 2000, 1129, "adjustment-look.png", |app| {
+        app.view.selection = vec![id];
+        let at = app.dock().find_tab(|t| *t == ve_ui::Tab::Color).unwrap();
+        app.dock_mut().focus_tab(at);
+    });
+}

@@ -39,7 +39,21 @@ struct Header {
     schema_version: u32,
 }
 
+/// The keys of the colour tables `p`'s clips use.
+fn luts_used(p: &Project) -> std::collections::HashSet<&str> {
+    let clips = p.sequences.values().flat_map(|s| s.tracks.iter()).flat_map(|t| t.clips.iter());
+    clips.flat_map(|c| c.effects.iter()).filter_map(|e| match e.params.get("lut") {
+        Some(ve_model::Param::Constant(ve_model::Value::Text(k))) => Some(k.as_str()),
+        _ => None,
+    }).collect()
+}
+
+/// Write `p`, without the colour tables that were only tried.
 pub fn write(p: &Project, w: &mut dyn Write) -> Result<(), ProjectFileError> {
+    let used = luts_used(p);
+    let mut kept = p.clone();
+    kept.luts = p.luts.iter().filter(|(k, _)| used.contains(k.as_str())).map(|(k, l)| (k.clone(), l.clone())).collect();
+    let p = &kept;
     let out = Out { format: FILE_FORMAT, schema_version: SCHEMA_VERSION, project: p };
     serde_json::to_writer_pretty(&mut *w, &out).map_err(|e| ProjectFileError::Damaged(e.to_string()))?;
     w.flush()?;

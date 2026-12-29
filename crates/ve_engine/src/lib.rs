@@ -20,6 +20,7 @@ pub mod export;
 pub mod frame;
 mod project_file;
 mod jobs;
+mod lut;
 mod proxy;
 mod record;
 mod recovery;
@@ -70,6 +71,8 @@ pub enum EngineError {
     Media(#[from] MediaError),
     #[error(transparent)]
     File(#[from] ProjectFileError),
+    #[error("{0}: {1}")]
+    Lut(String, lut::LutError),
     #[error(transparent)]
     Captions(#[from] captions::CaptionError),
 }
@@ -115,11 +118,15 @@ pub struct Engine {
     session_lock: Option<recovery::SessionLock>,
     /// Whether unsaved work is kept for the next start (the app; not tools).
     recovery: bool,
+    /// The colour tables the user has added, by name.
+    luts: Arc<Vec<String>>,
     events: Vec<Event>,
 }
 
 /// Where fonts the user added are kept, in the app's data.
 const FONTS: &str = "Fonts";
+/// And colour tables.
+const LUTS: &str = "LUTs";
 /// No font file is this long (the largest, all of Chinese in nine weights,
 /// are under 200 MB).
 const MAX_FONT: u64 = 256 << 20;
@@ -164,10 +171,12 @@ impl Engine {
             autosave_file: None,
             session_lock: None,
             recovery: false,
+            luts: Default::default(),
             events: Vec::new(),
         };
         e.load_plugins();
         e.load_added_fonts();
+        e.list_luts();
         e
     }
 
@@ -484,11 +493,91 @@ impl Engine {
         }
     }
 
-    /// Import a file by what it is: captions, a font, or media for the bin.
+    /// Keep a `.cube` file the user picked among the looks there are to
+    /// choose from, here and in every project. Returns its name.
+    pub fn add_lut(&mut self, picked: &str) -> Result<String, EngineError> {
+        let file = self.platform.storage.make_ref(picked)?;
+        let lut = self.read_lut(&file)?;
+        let bytes = {
+            use std::io::Read;
+            let mut b = Vec::new();
+            self.platform.storage.open_read(&file)?.take(lut::MAX_BYTES).read_to_end(&mut b).map_err(StorageError::from)?;
+            b
+        };
+        let keep = self.platform.storage.location(ve_ports::Location::AppData, &format!("{LUTS}/{}.cube", lut.name))?;
+        self.platform.storage.write_atomic(&keep, &bytes)?;
+        self.list_luts();
+        self.events.push(Event::Note(format!("LUT added: {}. Choose it under Lumetri Color.", lut.name)));
+        Ok(lut.name)
+    }
+
+    fn read_lut(&self, file: &MediaRef) -> Result<Lut, EngineError> {
+        use std::io::Read;
+        let storage = &self.platform.storage;
+        let full = storage.display_name(file);
+        let name = full.rsplit_once('.').map_or(full.as_str(), |(n, _)| n);
+        let mut bytes = Vec::new();
+        storage.open_read(file)?.take(lut::MAX_BYTES + 1).read_to_end(&mut bytes).map_err(StorageError::from)?;
+        if bytes.len() as u64 > lut::MAX_BYTES {
+            return Err(EngineError::Lut(full, lut::LutError::File));
+        }
+        lut::parse(&String::from_utf8_lossy(&bytes), name).map_err(|e| EngineError::Lut(full.clone(), e))
+    }
+
+    /// Look again at which looks there are.
+    fn list_luts(&mut self) {
+        let storage = &self.platform.storage;
+        let files = storage.list(ve_ports::Location::AppData, LUTS).unwrap_or_default();
+        let mut names: Vec<String> = files.iter().filter_map(|f| storage.display_name(&f.file).strip_suffix(".cube").map(String::from)).collect();
+        names.sort_by_key(|n| n.to_lowercase());
+        self.luts = Arc::new(names);
+    }
+
+    /// The looks there are to choose from, by name.
+    pub fn luts(&self) -> &Arc<Vec<String>> {
+        &self.luts
+    }
+
+    /// Give `clip` the look called `name` (in place of one it has), or take
+    /// it off. The table goes into the project.
+    pub fn set_clip_lut(&mut self, clip: ClipId, name: Option<&str>) -> Result<(), EngineError> {
+        let (_, _, c) = self.project.find_clip(clip).ok_or(CommandError::NotFound("clip"))?;
+        let has = c.effects.iter().find(|e| e.plugin.id == intrinsic::LUT).map(|e| e.id);
+        let index = c.effects.len();
+        let Some(name) = name else {
+            if let Some(effect) = has {
+                self.execute(Command::RemoveEffect { clip, effect })?;
+            }
+            return Ok(());
+        };
+        let file = self.platform.storage.location(ve_ports::Location::AppData, &format!("{LUTS}/{name}.cube"))?;
+        let lut = self.read_lut(&file)?;
+        let key = lut.key();
+        let mut commands = Vec::new();
+        if !self.project.luts.contains_key(&key) {
+            commands.push(Command::SetLut { key: key.clone(), lut: Some(Arc::new(lut)) });
+        }
+        let value = Param::Constant(Value::Text(key));
+        commands.push(match has {
+            Some(effect) => Command::SetEffectParam { clip, effect, param: "lut".into(), value: Some(value) },
+            None => {
+                let params = [("lut".to_string(), value), ("intensity".to_string(), Param::Constant(Value::Float(100.0)))].into_iter().collect();
+                Command::AddEffect { clip, index, effect: Arc::new(Effect { id: EffectId::new(), plugin: intrinsic::plugin_ref(intrinsic::LUT), enabled: true, params }) }
+            }
+        });
+        self.execute(Command::Batch { label: format!("LUT {name}"), commands })?;
+        Ok(())
+    }
+
+    /// Import a file by what it is: captions, a font, a colour table, or
+    /// media for the bin.
     pub fn import_any(&mut self, picked: &str) -> Result<(), EngineError> {
         let ext = picked.rsplit_once('.').map(|(_, e)| e.to_lowercase()).unwrap_or_default();
         if ["ttf", "otf", "ttc", "otc"].contains(&ext.as_str()) {
             return self.add_font(picked).map(drop);
+        }
+        if ext == "cube" {
+            return self.add_lut(picked).map(drop);
         }
         match CaptionFormat::of_file(picked) {
             Some(_) => self.import_captions(picked).map(drop),

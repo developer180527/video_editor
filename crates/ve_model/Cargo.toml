@@ -11,6 +11,7 @@ ve_time.workspace = true
 serde.workspace = true
 imbl.workspace = true
 ulid.workspace = true
+half.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

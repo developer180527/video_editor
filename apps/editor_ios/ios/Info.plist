@@ -21,6 +21,13 @@
     <key>UTImportedTypeDeclarations</key>
     <array>
         <dict>
+            <key>UTTypeIdentifier</key><string>org.ve.cube-lut</string>
+            <key>UTTypeDescription</key><string>Color LUT</string>
+            <key>UTTypeConformsTo</key><array><string>public.text</string></array>
+            <key>UTTypeTagSpecification</key>
+            <dict><key>public.filename-extension</key><array><string>cube</string></array></dict>
+        </dict>
+        <dict>
             <key>UTTypeIdentifier</key><string>org.ve.subrip</string>
             <key>UTTypeDescription</key><string>SubRip captions</string>
             <key>UTTypeConformsTo</key><array><string>public.text</string></array>

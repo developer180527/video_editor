@@ -65,6 +65,8 @@ pub enum HostRequest {
     ImportMedia,
     /// Pick font files to add; import what is chosen, as media is.
     AddFonts,
+    /// Pick `.cube` files to add; import what is chosen.
+    AddLuts,
     SaveProjectAs,
     OpenProject,
     /// Ask where to export; answer with [`EditorUi::start_export`].
@@ -1579,7 +1581,7 @@ impl PictureKey {
                 match &l.source {
                     ve_render::LayerSource::Frame(p) => out.push(std::sync::Arc::as_ptr(p) as usize),
                     ve_render::LayerSource::Nested(n) => walk(&n.layers, out),
-                    ve_render::LayerSource::Shader(_) => {}
+                    ve_render::LayerSource::Shader(_) | ve_render::LayerSource::Backdrop => {}
                 }
                 if let Some(t) = l.transition.as_ref().and_then(|t| t.incoming.as_ref()) {
                     walk(std::slice::from_ref(t), out);

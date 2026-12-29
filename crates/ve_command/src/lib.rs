@@ -98,6 +98,8 @@ pub enum Command {
     SetTrackLayout { sequence: SequenceId, track: TrackId, layout: ChannelLayout },
     /// A caption track's language and look.
     SetCaptionSettings { sequence: SequenceId, track: TrackId, settings: Arc<CaptionSettings> },
+    /// Keep a colour table in the project under its key, or drop it.
+    SetLut { key: String, lut: Option<Arc<Lut>> },
     /// Several commands as one undo step, all or nothing.
     Batch { label: String, commands: Vec<Command> },
 }
@@ -143,6 +145,7 @@ impl Command {
             Command::SetMarks { .. } => "Change Markers".into(),
             Command::SetTrackLayout { .. } => "Change Track Channels".into(),
             Command::SetCaptionSettings { .. } => "Change Caption Style".into(),
+            Command::SetLut { .. } => "Change LUT".into(),
             Command::Batch { label, .. } => label.clone(),
         }
     }
@@ -368,6 +371,13 @@ impl Command {
                 }
                 let old = t.captions.replace(settings.clone()).unwrap_or_default();
                 SetCaptionSettings { sequence: *sequence, track: *track, settings: old }
+            }
+            SetLut { key, lut } => {
+                let old = match lut {
+                    Some(l) => p.luts.insert(key.clone(), l.clone()),
+                    None => p.luts.remove(key),
+                };
+                SetLut { key: key.clone(), lut: old }
             }
             Batch { label, commands } => {
                 // Applied in order on a scratch copy; `p` changes only if all succeed.

@@ -148,6 +148,11 @@ fn tree(ui: &mut Ui, app: &mut EditorUi, clip: &Arc<Clip>, video: bool) {
         for e in &clip.effects {
             let info = registry.find(&e.plugin);
             let label = info.map(|i| i.name.clone()).unwrap_or_else(|| format!("{} (missing)", e.plugin.id));
+            // A colour table goes by its name.
+            let label = match e.params.get("lut") {
+                Some(Param::Constant(Value::Text(k))) => app.snap().luts.get(k).map_or(label, |l| format!("LUT: {}", l.name)),
+                _ => label,
+            };
             let intrinsic = info.is_some_and(|i| matches!(i.implementation, Implementation::Intrinsic));
             let mut open = !app.view.closed.contains(&e.id);
             let (_, s) = row(ui, ("g", e.id), 20.0, |ui| group(ui, app, clip, e, &label, intrinsic, &mut open, info), |ui| lane(ui, span, None));

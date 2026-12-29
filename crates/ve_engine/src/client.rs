@@ -41,6 +41,8 @@ pub struct Published {
     pub transport: Transport,
     pub audio_clock: Option<Arc<ve_ports::AudioClock>>,
     pub plugins: Arc<PluginRegistry>,
+    /// The looks (LUTs) there are to choose from.
+    pub luts: Arc<Vec<String>>,
     pub capabilities: Capabilities,
     /// Work in progress, for a status line ("Importing clip.mov").
     pub busy: Option<String>,
@@ -63,6 +65,7 @@ enum Request {
     Undo,
     Redo,
     Import(Vec<String>),
+    ClipLut(ve_model::ClipId, Option<String>),
     ExportCaptions(ve_model::TrackId, MediaRef, crate::CaptionFormat),
     /// Import a file and lay it on `track` at `at` (a finished voice-over).
     ImportPlaced { picked: String, track: ve_model::TrackId, at: Time },
@@ -142,6 +145,7 @@ fn publish(e: &Engine, busy: Option<String>) -> Published {
         transport: e.transport().clone(),
         audio_clock: e.audio_clock(),
         plugins: e.plugins().clone(),
+        luts: e.luts().clone(),
         capabilities: e.capabilities(),
         busy,
         meters: e.meters(),
@@ -252,6 +256,11 @@ impl Engine {
                                 if let Err(err) = self.import_any(&p) {
                                     let _ = etx.send(Event::Error(format!("{p}: {err}")));
                                 }
+                            }
+                        }
+                        Request::ClipLut(clip, name) => {
+                            if let Err(err) = self.set_clip_lut(clip, name.as_deref()) {
+                                let _ = etx.send(Event::Error(err.to_string()));
                             }
                         }
                         Request::ExportCaptions(track, to, format) => {
@@ -416,6 +425,11 @@ impl EngineClient {
     /// of the active sequence.
     pub fn import(&self, paths: Vec<String>) {
         self.send(Request::Import(paths));
+    }
+
+    /// Give `clip` the look called `name`, or take off the one it has.
+    pub fn set_clip_lut(&self, clip: ve_model::ClipId, name: Option<String>) {
+        self.send(Request::ClipLut(clip, name));
     }
 
     /// Write `track`'s captions to `to`.

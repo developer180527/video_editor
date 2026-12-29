@@ -11,7 +11,7 @@ use std::sync::Arc;
 use libgui::*;
 use ve_engine::{edit, intrinsic, Command, Edge, MarksOwner};
 use ve_model::*;
-use ve_time::Time;
+use ve_time::{Time, TimeRange};
 
 use crate::EditorUi;
 
@@ -398,6 +398,38 @@ impl EditorUi {
         self.view.selection = vec![clip.id];
         let r = edit::overwrite(self.snap(), seq.id, at, &[(track, Arc::new(clip))]);
         self.run_edit(r);
+    }
+
+    /// An adjustment layer over the selected clips, else the marked range,
+    /// else from the playhead: above every clip there, so that it grades
+    /// them all — on a new track when no free one is.
+    pub(crate) fn new_adjustment_layer(&mut self) {
+        let Some(seq) = self.active_seq() else { return };
+        let on_video = |id: &ClipId| seq.tracks.iter().filter(|t| t.kind == TrackKind::Video).flat_map(|t| t.clips.iter()).find(|c| c.id == *id).map(|c| c.timeline_range());
+        let picked: Vec<TimeRange> = self.view.selection.iter().filter_map(on_video).collect();
+        let still = Time::from_seconds_f64(self.settings().still_seconds as f64).round_to_frame(self.rate());
+        let range = match (picked.iter().map(|r| r.start).min(), picked.iter().map(|r| r.end()).max(), seq.marks.in_point, seq.marks.out_point) {
+            (Some(a), Some(b), ..) => TimeRange::from_bounds(a, b),
+            (.., Some(a), Some(b)) if b > a => TimeRange::from_bounds(a, b),
+            _ => TimeRange::new(self.playhead, still),
+        };
+        let Some(clip) = ve_engine::make_generator_clip(&self.st.plugins, &seq.format, &intrinsic::plugin_ref(intrinsic::ADJUSTMENT), range.duration) else { return };
+        let clip = Arc::new(Clip { timeline_start: range.start, ..clip });
+        let id = clip.id;
+        let video = || seq.tracks.iter().enumerate().filter(|(_, t)| t.kind == TrackKind::Video);
+        let busy = video().filter(|(_, t)| !t.is_free(range, None) || t.locked).map(|(i, _)| i).max();
+        let free = video().find(|(i, _)| busy.is_none_or(|b| *i > b)).map(|(_, t)| t.id);
+        let mut commands = Vec::new();
+        let track = free.unwrap_or_else(|| {
+            let track = Track::new(TrackKind::Video, format!("V{}", video().count() + 1));
+            let id = track.id;
+            let index = video().last().map_or(0, |(i, _)| i + 1);
+            commands.push(Command::AddTrack { sequence: seq.id, index, track: Arc::new(track) });
+            id
+        });
+        commands.push(Command::AddClip { sequence: seq.id, track, clip });
+        self.view.selection = vec![id];
+        self.run(Command::Batch { label: "New Adjustment Layer".into(), commands });
     }
 
     // ---- media -------------------------------------------------------------

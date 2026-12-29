@@ -48,6 +48,45 @@ fn param_values(info: &[ParamInfo], given: &[(String, Value)], space: WorkingSpa
         .collect()
 }
 
+/// What the LUT effect's shader needs besides its amount: the table's
+/// shape and domain, and the way to display colours and back.
+fn lut_values(l: &Lut, space: WorkingSpace) -> Vec<[f32; 4]> {
+    let wide = |v: [f32; 3]| [v[0], v[1], v[2], 0.0];
+    let mut v = vec![[l.size as f32, l.curves as u8 as f32, 0.0, 0.0], wide(l.domain[0]), wide(l.domain[1])];
+    v.extend(ve_render::lut_matrices(space).into_iter().flatten());
+    v
+}
+
+/// `l` as a shader reads it: a cube's blue slices side by side. Made once
+/// per table while it is in use: the compositor knows it by its address.
+fn lut_table(key: &str, l: &Lut) -> Arc<ve_render::Table> {
+    use std::sync::Mutex;
+    static MADE: Mutex<Vec<(String, Arc<ve_render::Table>)>> = Mutex::new(Vec::new());
+    let mut made = MADE.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((_, t)) = made.iter().find(|(k, _)| k == key) {
+        return t.clone();
+    }
+    let n = l.size as usize;
+    let (w, h) = if l.curves { (n, 1) } else { (n * n, n) };
+    let one = half::f16::ONE.to_le_bytes();
+    let mut rgba16f = Vec::with_capacity(w * h * 8);
+    for y in 0..h {
+        for x in 0..w {
+            let i = if l.curves { x } else { (x / n * n + y) * n + x % n };
+            for c in &l.table[i * 3..i * 3 + 3] {
+                rgba16f.extend(c.to_le_bytes());
+            }
+            rgba16f.extend(one);
+        }
+    }
+    let t = Arc::new(ve_render::Table { width: w as u32, height: h as u32, rgba16f });
+    if made.len() >= 16 {
+        made.remove(0);
+    }
+    made.push((key.to_string(), t.clone()));
+    t
+}
+
 /// Resolve `plan` (of the active sequence). With `wait`, block for exact
 /// frames (export); without, take what the decoders have (playback).
 pub fn resolve(project: &Project, plan: FramePlan, registry: &Registry, pool: &Arc<VideoPool>, wait: Option<Duration>) -> Frame {
@@ -119,6 +158,7 @@ impl Resolver<'_> {
                 let size = video.map_or((frame.width, frame.height), |v| v.display_size());
                 (LayerSource::Frame(frame), size, None)
             }
+            ClipSource::Generator { plugin } if plugin.id == intrinsic::ADJUSTMENT => (LayerSource::Backdrop, seq_size, Some(plugin.clone())),
             ClipSource::Generator { plugin } => {
                 // Its parameters are its own effect on the clip.
                 let params = l.effects.iter().find(|e| e.plugin == *plugin).map(|e| e.params.clone()).unwrap_or_default();
@@ -131,7 +171,7 @@ impl Resolver<'_> {
                             wgsl: info.wgsl.as_deref()?.into(),
                             params: param_values(&info.params, &params, self.space),
                             time: l.clip_time.as_seconds_f64() as f32,
-                            mips: info.reads_levels,
+                            mips: info.reads_levels, table: None
                         })
                     }
                 };
@@ -164,12 +204,22 @@ impl Resolver<'_> {
                 if matches!(info.implementation, Implementation::Intrinsic) || info.kind != EffectKind::Filter {
                     return None;
                 }
+                let mut params = param_values(&info.params, &e.params, self.space);
+                let mut table = None;
+                if e.plugin.id == intrinsic::LUT {
+                    // One that has not been chosen (or is gone) does nothing.
+                    let key = e.params.iter().find_map(|(k, v)| if let ("lut", Value::Text(t)) = (k.as_str(), v) { Some(t) } else { None })?;
+                    let lut = self.project.luts.get(key)?;
+                    params.extend(lut_values(lut, self.space));
+                    table = Some(lut_table(key, lut));
+                }
                 Some(GpuEffect {
                     key: format!("{}@{}", e.plugin.id, e.plugin.major_version),
                     wgsl: info.wgsl.as_deref()?.into(),
-                    params: param_values(&info.params, &e.params, self.space),
+                    params,
                     time: l.clip_time.as_seconds_f64() as f32,
                     mips: info.reads_levels,
+                    table,
                 })
             })
             .collect();
@@ -178,13 +228,13 @@ impl Resolver<'_> {
             // put on video) dissolves.
             let info = self.registry.find(&t.plugin).filter(|i| i.wgsl.is_some()).or_else(|| self.registry.find(&intrinsic::plugin_ref(intrinsic::DISSOLVE)));
             let effect = info.map_or_else(
-                || GpuEffect { key: String::new(), wgsl: "".into(), params: vec![], time: 0.0, mips: false },
+                || GpuEffect { key: String::new(), wgsl: "".into(), params: vec![], time: 0.0, mips: false, table: None },
                 |i| GpuEffect {
                     key: format!("{}@{}", i.plugin.id, i.plugin.major_version),
                     wgsl: i.wgsl.as_deref().unwrap_or_default().into(),
                     params: param_values(&i.params, &t.params, self.space),
                     time: 0.0,
-                    mips: i.reads_levels,
+                    mips: i.reads_levels, table: None
                 },
             );
             let incoming = t.incoming.as_ref().and_then(|x| self.layer(x, seq_size));
@@ -219,7 +269,7 @@ pub fn effect_shaders(project: &Project, registry: &Registry) -> Vec<GpuEffect> 
         let Some(wgsl) = info.wgsl.as_deref() else { return };
         let key = format!("{}@{}", r.id, r.major_version);
         if !out.iter().any(|e| e.key == key) {
-            out.push(GpuEffect { key, wgsl: wgsl.into(), params: vec![], time: 0.0, mips: info.reads_levels });
+            out.push(GpuEffect { key, wgsl: wgsl.into(), params: vec![], time: 0.0, mips: info.reads_levels, table: None });
         }
     };
     for seq in project.sequences.values() {

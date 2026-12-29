@@ -46,6 +46,8 @@ pub enum Action {
     NewTitle,
     NewColorMatte,
     NewBars,
+    /// A clip whose effects work on everything under it.
+    NewAdjustmentLayer,
     OpenSettings,
     /// The Source monitor's marked part into the sequence.
     InsertFromSource,
@@ -214,7 +216,7 @@ impl EditorUi {
             .item("Edit Marker…", Action::EditMarker, None, self.view.selected_marker.is_some());
         out.push(b.menu("Markers"));
 
-        b.on("New Title", Action::NewTitle, None).on("New Color Matte", Action::NewColorMatte, None).on("New Bars", Action::NewBars, None);
+        b.on("New Title", Action::NewTitle, None).on("New Color Matte", Action::NewColorMatte, None).on("New Bars", Action::NewBars, None).on("New Adjustment Layer", Action::NewAdjustmentLayer, None);
         b.sep()
             .on("Add Caption", Action::AddCaption, Some(Chord::primary(Key::C).alt()))
             .item("Split Caption at Playhead", Action::SplitCaption, None, captions)
@@ -301,6 +303,7 @@ impl EditorUi {
             }
             Action::NewColorMatte => self.new_generator(&intrinsic::plugin_ref(intrinsic::COLOR_MATTE), self.playhead, None),
             Action::NewBars => self.new_generator(&intrinsic::plugin_ref(intrinsic::BARS), self.playhead, None),
+            Action::NewAdjustmentLayer => self.new_adjustment_layer(),
             Action::Lift => self.lift(),
             Action::Extract => self.extract(),
             Action::MatchFrame => self.match_frame(),

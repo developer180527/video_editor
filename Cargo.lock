@@ -3078,6 +3078,7 @@ dependencies = [
 name = "ve_engine"
 version = "0.1.0"
 dependencies = [
+ "half",
  "media_ffmpeg",
  "platform_headless",
  "png",
@@ -3113,6 +3114,7 @@ dependencies = [
 name = "ve_model"
 version = "0.1.0"
 dependencies = [
+ "half",
  "imbl",
  "serde",
  "serde_json",

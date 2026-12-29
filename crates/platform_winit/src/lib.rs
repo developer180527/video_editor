@@ -78,6 +78,8 @@ pub enum FileDialog {
     OpenMedia,
     /// Pick font files to add.
     OpenFonts,
+    /// Pick colour tables (`.cube`) to add.
+    OpenLuts,
     OpenProject,
     SaveProject { default_name: String },
     /// Where to write an export; `extension` without the dot.
@@ -921,6 +923,7 @@ impl<A: ShellApp> Shell<A> {
                 FileDialog::OpenFonts => {
                     rfd::FileDialog::new().set_title("Add Fonts").add_filter("Fonts", &["ttf", "otf", "ttc", "otc"]).pick_files().unwrap_or_default()
                 }
+                FileDialog::OpenLuts => rfd::FileDialog::new().set_title("Add LUTs").add_filter("LUTs", &["cube"]).pick_files().unwrap_or_default(),
                 FileDialog::OpenProject => rfd::FileDialog::new()
                     .set_title("Open Project")
                     .add_filter("Project", &["veproj"])

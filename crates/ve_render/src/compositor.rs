@@ -80,6 +80,26 @@ pub struct GpuEffect {
     pub time: f32,
     /// The shader reads its inputs below level 0: build mip chains first.
     pub mips: bool,
+    /// Numbers the shader reads as `source_b` (a colour table).
+    pub table: Option<Arc<Table>>,
+}
+
+/// A picture of numbers for a shader: half-float RGBA. Known by its address:
+/// keep one `Arc` for one table.
+#[derive(Debug)]
+pub struct Table {
+    pub width: u32,
+    pub height: u32,
+    pub rgba16f: Vec<u8>,
+}
+
+/// Rec.709 light from the working space's and back, by columns: how a colour
+/// table's shader gets to display colours.
+pub fn lut_matrices(space: WorkingSpace) -> [[[f32; 4]; 3]; 2] {
+    match space {
+        WorkingSpace::AcesCg => [columns(ap1_to_709()), columns(REC709_TO_AP1)],
+        WorkingSpace::LinearRec709 => [columns(IDENTITY); 2],
+    }
 }
 
 /// One layer, with everything resolved.
@@ -119,6 +139,10 @@ pub enum LayerSource {
     Shader(GpuEffect),
     /// A nested sequence, composited (scene-linear) at its own size.
     Nested(Box<NestedLayers>),
+    /// Everything drawn under the layer so far (an adjustment layer): its
+    /// effects work on that, and the result takes its place where the layer
+    /// lies, as far as it is opaque.
+    Backdrop,
 }
 
 /// A nested sequence's layers, drawn into one picture.
@@ -581,6 +605,8 @@ struct Slot {
     quad_bg: [Option<wgpu::BindGroup>; 2],
     /// By effect index, then by source texture.
     effect_bg: Vec<[Option<wgpu::BindGroup>; 2]>,
+    /// The table each of those was made with.
+    effect_tables: Vec<Option<Arc<Table>>>,
     /// By texture, then by level (reading the level above).
     mip_bg: [Vec<wgpu::BindGroup>; 2],
     /// A layer with effects shown much smaller than it is stored: the
@@ -650,6 +676,7 @@ impl Slot {
             imported: Vec::new(),
             quad_bg: [None, None],
             effect_bg: Vec::new(),
+            effect_tables: Vec::new(),
             mip_bg: [Vec::new(), Vec::new()],
             whole: None,
             whole_key: (0, 0, 0),
@@ -753,6 +780,11 @@ pub struct Compositor {
     decode_layout: wgpu::BindGroupLayout,
     one_layout: wgpu::BindGroupLayout,
     composite: HashMap<Blend, wgpu::RenderPipeline>,
+    /// Puts a picture in the place of what is there, by a constant amount
+    /// (over is not that where either is see-through).
+    replace: wgpu::RenderPipeline,
+    /// Tables on the GPU, newest last.
+    tables: Vec<(Arc<Table>, wgpu::TextureView)>,
     display: wgpu::RenderPipeline,
     display_deep: wgpu::RenderPipeline,
     /// Render the output at 16 bits ([`DEEP_FORMAT`]) instead of 8.
@@ -875,6 +907,8 @@ impl Compositor {
             .into_iter()
             .map(|b| (b, pipeline(device, COMPOSITE, "vs_quad", "fs_quad", &one_layout, WORKING_FORMAT, Some(blend_state(b)))))
             .collect();
+        let by_constant = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::OneMinusConstant, operation: wgpu::BlendOperation::Add };
+        let replace = pipeline(device, COMPOSITE, "vs_quad", "fs_quad", &one_layout, WORKING_FORMAT, Some(wgpu::BlendState { color: by_constant, alpha: by_constant }));
         let display = pipeline(device, &format!("{COMMON}{DISPLAY}"), "vs_full", "fs_display", &one_layout, DISPLAY_FORMAT, None);
         let display_deep = pipeline(device, &format!("{COMMON}{DISPLAY}"), "vs_full", "fs_display_deep", &one_layout, DEEP_FORMAT, None);
         let mip = pipeline(device, &format!("{COMMON}{MIP}"), "vs_full", "fs_mip", &one_layout, WORKING_FORMAT, None);
@@ -889,6 +923,8 @@ impl Compositor {
             decode_layout,
             one_layout,
             composite,
+            replace,
+            tables: Vec::new(),
             display,
             display_deep,
             deep_output: false,
@@ -1200,6 +1236,7 @@ impl Compositor {
     ) {
         for layer in layers {
             match &layer.transition {
+                None if matches!(layer.source, LayerSource::Backdrop) => self.draw_backdrop(device, queue, enc, target, out, layer, seq_size, next),
                 None => self.draw_layer(device, queue, enc, target, out, layer, seq_size, space, next),
                 Some(tr) => self.draw_transition(device, queue, enc, target, out, layer, tr, seq_size, space, next),
             }
@@ -1236,14 +1273,23 @@ impl Compositor {
         let (a, b, a_all, b_all) = (ta.base.clone(), tb.base.clone(), ta.all.clone(), tb.all.clone());
         let c = self.slots[i].trans_mix.as_ref().unwrap().view.clone();
         let (a, b, c) = (&a, &b, &c);
-        self.owed.extend([a.clone(), b.clone()]);
+        // An adjustment layer's side is the picture under it, adjusted: then
+        // both sides start from that picture, and the mix takes its place.
+        let is_backdrop = |l: &RenderLayer| matches!(l.source, LayerSource::Backdrop);
+        let whole = is_backdrop(layer) || tr.incoming.as_ref().is_some_and(is_backdrop);
+        if whole {
+            self.pay(enc, target);
+            self.copy(device, enc, target, a);
+            self.copy(device, enc, target, b);
+        } else {
+            self.owed.extend([a.clone(), b.clone()]);
+        }
         let plain = |l: &RenderLayer| RenderLayer { transition: None, ..l.clone() };
         let (going, coming) = if tr.self_incoming { (None, Some(plain(layer))) } else { (Some(plain(layer)), tr.incoming.as_ref().map(plain)) };
-        if let Some(l) = &going {
-            self.draw_layer(device, queue, enc, a, out, l, seq_size, space, next);
-        }
-        if let Some(l) = &coming {
-            self.draw_layer(device, queue, enc, b, out, l, seq_size, space, next);
+        for (side, l) in [(a, &going), (b, &coming)] {
+            if let Some(l) = l {
+                self.draw(device, queue, enc, side, out, std::slice::from_ref(l), seq_size, space, next);
+            }
         }
         self.pay(enc, a);
         self.pay(enc, b);
@@ -1284,7 +1330,59 @@ impl Compositor {
         let bg = self.bind(device, &self.one_layout, &self.slots[i].ident_buf.buf, &[mixed]);
         let load = self.load(target);
         let mut pass = begin(enc, target, load);
-        pass.set_pipeline(&self.composite[&Blend::Normal]);
+        if whole {
+            pass.set_pipeline(&self.replace);
+            pass.set_blend_constant(wgpu::Color::WHITE);
+        } else {
+            pass.set_pipeline(&self.composite[&Blend::Normal]);
+        }
+        pass.set_bind_group(0, &bg, &[]);
+        pass.draw(0..6, 0..1);
+    }
+
+    /// `from`, as it is, into `to` (of the same size).
+    fn copy(&self, device: &wgpu::Device, enc: &mut wgpu::CommandEncoder, from: &wgpu::TextureView, to: &wgpu::TextureView) {
+        let bg = self.bind(device, &self.one_layout, &self.empty_buf.buf, &[from]);
+        let mut pass = begin(enc, to, Some(wgpu::Color::TRANSPARENT));
+        pass.set_pipeline(&self.mip);
+        pass.set_bind_group(0, &bg, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    /// An adjustment layer: what `target` holds, through the layer's
+    /// effects, back in its place — within the layer's bounds (its Motion),
+    /// and as much as its opacity says.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_backdrop(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, out: (u32, u32), layer: &RenderLayer, seq_size: (u32, u32), next: &mut usize) {
+        let i = self.slot(device, next);
+        let opacity = layer.opacity.clamp(0.0, 1.0);
+        if opacity == 0.0 || (layer.effects.is_empty() && layer.blend == Blend::Normal) {
+            return;
+        }
+        self.pay(enc, target);
+        let levels = if layer.effects.iter().any(|e| e.mips) { full_levels(out.0, out.1) } else { 1 };
+        self.layer_pair(device, i, out.0, out.1, levels);
+        let first = self.slots[i].pair.as_ref().unwrap()[0].base.clone();
+        self.copy(device, enc, target, &first);
+        let cur = self.run_effects(device, queue, enc, i, &layer.effects, out.0 as f32 / seq_size.0.max(1) as f32);
+        // The layer's shape, showing the picture that lies under it.
+        let mut corners = quad(&layer.motion, (layer.size.0 as f32, layer.size.1 as f32), (seq_size.0 as f32, seq_size.1 as f32));
+        for c in &mut corners {
+            [c[2], c[3]] = [(c[0] + 1.0) / 2.0, (1.0 - c[1]) / 2.0];
+        }
+        let mut u: Vec<f32> = corners.iter().flatten().copied().collect();
+        u.extend([opacity, 0.0, 0.0, 0.0]);
+        self.slots[i].quad_buf.set(queue, &u);
+        let s = &self.slots[i];
+        let bg = self.bind(device, &self.one_layout, &s.quad_buf.buf, &[&s.pair.as_ref().unwrap()[cur].base]);
+        let mut pass = begin(enc, target, None);
+        if layer.blend == Blend::Normal {
+            pass.set_pipeline(&self.replace);
+            let k = opacity as f64;
+            pass.set_blend_constant(wgpu::Color { r: k, g: k, b: k, a: k });
+        } else {
+            pass.set_pipeline(&self.composite[&layer.blend]);
+        }
         pass.set_bind_group(0, &bg, &[]);
         pass.draw(0..6, 0..1);
     }
@@ -1313,6 +1411,7 @@ impl Compositor {
                 (((layer.size.0 as f32 * k).round() as u32).max(1), ((layer.size.1 as f32 * k).round() as u32).max(1))
             }
             LayerSource::Nested(n) => (n.width, n.height),
+            LayerSource::Backdrop => return, // (drawn by draw_backdrop)
         };
         if let LayerSource::Frame(f) = &layer.source {
             if !self.upload(device, queue, i, f) {
@@ -1437,6 +1536,7 @@ impl Compositor {
                 self.draw(device, queue, enc, &first, (n.width, n.height), &n.layers, n.seq_size, space, next);
                 self.pay(enc, &first);
             }
+            LayerSource::Backdrop => {}
         }
         // 1b. Reduced: the whole picture's mip chain, then one trilinear
         // pass down into the pair.
@@ -1456,46 +1556,8 @@ impl Compositor {
             pass.set_bind_group(0, s.reduce_bg.as_ref(), &[]);
             pass.draw(0..3, 0..1);
         }
-        let mut cur = 0;
-
         // 2. Effects.
-        for (k, e) in layer.effects.iter().enumerate() {
-            if self.effect_pipeline(device, e).is_none() {
-                continue;
-            }
-            let mut vals = vec![0f32; 64 * 4 + 4];
-            for (n, p) in e.params.iter().take(64).enumerate() {
-                vals[n * 4..n * 4 + 4].copy_from_slice(p);
-            }
-            vals[256] = e.time;
-            vals[258] = fx_scale;
-            // Only a shader that reads below level 0 needs the chain built.
-            if e.mips {
-                self.layer_mips(device, enc, i, cur);
-            }
-            let s = &mut self.slots[i];
-            while s.effect_bufs.len() <= k {
-                s.effect_bufs.push(uniform_buf(device, EFFECT_BYTES));
-                s.effect_bg.push([None, None]);
-            }
-            s.effect_bufs[k].set(queue, &vals);
-            if self.slots[i].effect_bg[k][cur].is_none() {
-                let s = &self.slots[i];
-                // Bindings: source (with its mip chain), (unused slot), source_b.
-                let src = &s.pair.as_ref().unwrap()[cur].all;
-                let bg = self.bind(device, &self.effect_layout, &s.effect_bufs[k].buf, &[src, &self.dummy_view, &self.dummy_view]);
-                self.slots[i].effect_bg[k][cur] = Some(bg);
-            }
-            let s = &self.slots[i];
-            let nxt = cur ^ 1;
-            let pipe = (*self.effects[&e.key]).as_ref().unwrap();
-            let mut pass = begin(enc, &s.pair.as_ref().unwrap()[nxt].base, Some(wgpu::Color::TRANSPARENT));
-            pass.set_pipeline(pipe);
-            pass.set_bind_group(0, s.effect_bg[k][cur].as_ref(), &[]);
-            pass.draw(0..3, 0..1);
-            drop(pass);
-            cur = nxt;
-        }
+        let cur = self.run_effects(device, queue, enc, i, &layer.effects, fx_scale);
 
         // 3. Mip chain, when the layer is drawn below half size (or has
         // effects): each level a 2×2 average of the one above.
@@ -1523,6 +1585,82 @@ impl Compositor {
         pass.set_pipeline(&self.composite[&layer.blend]);
         pass.set_bind_group(0, s.quad_bg[cur].as_ref(), &[]);
         pass.draw(0..6, 0..1);
+    }
+
+    /// Run `effects` over slot `i`'s picture (in the first texture of its
+    /// pair); which of the pair holds the result. `scale`: texture pixels
+    /// per pixel of the picture at full quality.
+    fn run_effects(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, i: usize, effects: &[GpuEffect], fx_scale: f32) -> usize {
+        let mut cur = 0;
+        for (k, e) in effects.iter().enumerate() {
+            if self.effect_pipeline(device, e).is_none() {
+                continue;
+            }
+            let mut vals = vec![0f32; 64 * 4 + 4];
+            for (n, p) in e.params.iter().take(64).enumerate() {
+                vals[n * 4..n * 4 + 4].copy_from_slice(p);
+            }
+            vals[256] = e.time;
+            vals[258] = fx_scale;
+            // Only a shader that reads below level 0 needs the chain built.
+            if e.mips {
+                self.layer_mips(device, enc, i, cur);
+            }
+            let table = e.table.as_ref().map(|t| self.table(device, queue, t));
+            let s = &mut self.slots[i];
+            while s.effect_bufs.len() <= k {
+                s.effect_bufs.push(uniform_buf(device, EFFECT_BYTES));
+                s.effect_bg.push([None, None]);
+                s.effect_tables.push(None);
+            }
+            let same = match (&s.effect_tables[k], &e.table) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            };
+            if !same {
+                s.effect_tables[k] = e.table.clone();
+                s.effect_bg[k] = [None, None];
+            }
+            s.effect_bufs[k].set(queue, &vals);
+            if self.slots[i].effect_bg[k][cur].is_none() {
+                let s = &self.slots[i];
+                // Bindings: source (with its mip chain), (unused slot), source_b.
+                let src = &s.pair.as_ref().unwrap()[cur].all;
+                let bg = self.bind(device, &self.effect_layout, &s.effect_bufs[k].buf, &[src, &self.dummy_view, table.as_ref().unwrap_or(&self.dummy_view)]);
+                self.slots[i].effect_bg[k][cur] = Some(bg);
+            }
+            let s = &self.slots[i];
+            let nxt = cur ^ 1;
+            let pipe = (*self.effects[&e.key]).as_ref().unwrap();
+            let mut pass = begin(enc, &s.pair.as_ref().unwrap()[nxt].base, Some(wgpu::Color::TRANSPARENT));
+            pass.set_pipeline(pipe);
+            pass.set_bind_group(0, s.effect_bg[k][cur].as_ref(), &[]);
+            pass.draw(0..3, 0..1);
+            drop(pass);
+            cur = nxt;
+        }
+        cur
+    }
+
+    /// `t` on the GPU.
+    fn table(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, t: &Arc<Table>) -> wgpu::TextureView {
+        const KEPT: usize = 16;
+        if let Some(k) = self.tables.iter().position(|(x, _)| Arc::ptr_eq(x, t)) {
+            return self.tables[k].1.clone();
+        }
+        let tex = texture(device, "table", t.width, t.height, WORKING_FORMAT, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
+        queue.write_texture(
+            tex.as_image_copy(),
+            &t.rgba16f,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(t.width * 8), rows_per_image: Some(t.height) },
+            wgpu::Extent3d { width: t.width, height: t.height, depth_or_array_layers: 1 },
+        );
+        if self.tables.len() >= KEPT {
+            self.tables.remove(0);
+        }
+        self.tables.push((t.clone(), tex.create_view(&Default::default())));
+        self.tables.last().unwrap().1.clone()
     }
 
     /// Copy the monitor image back as RGBA8 rows (export, tests). Waits.

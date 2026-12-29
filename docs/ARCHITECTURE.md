@@ -225,6 +225,19 @@ Titles are laid out in sequence pixels and only drawn at the preview's scale,
 so lines break where the export breaks them. Fonts are named, not embedded, in
 projects; one that is not on a machine is shown in Inter and said to be missing.
 
+### D21. Adjustment layers and LUTs
+An adjustment layer is a clip of the generator `ve.adjustment`, whose picture
+is the target as drawn so far (`LayerSource::Backdrop`): its effects run on a
+copy, which then *replaces* what is there, within the clip's Motion and by its
+opacity. In a transition both sides start from that same picture. Captions are
+drawn after all video tracks, so they are never adjusted.
+
+A LUT is an effect (`ve.lut`) looked up in display colours, with its table
+bound as `source_b`: the frozen shader contract needed nothing new
+(`GpuEffect::table`). `.cube` files the user adds are kept in the app's data;
+a table in use is copied into the project (`Project::luts`, by content), so a
+grade opens the same on any machine. Tables only tried are left out on saving.
+
 ## Phases
 
 | Phase | Done when (on desktop **and** iPad) |

@@ -41,6 +41,8 @@ pub enum ModelError {
     BadMarks,
     #[error("clip {0}: captions belong on caption tracks, and nothing else does")]
     MisplacedCaption(ClipId),
+    #[error("the colour table {0} is damaged")]
+    BadLut(String),
     #[error("clip id {0} is used twice")]
     DuplicateClip(ClipId),
 }
@@ -101,6 +103,9 @@ pub fn validate(p: &Project) -> Result<(), ModelError> {
         }
     }
     check_nesting(p)?;
+    if let Some(l) = p.luts.values().find(|l| !l.is_whole()) {
+        return Err(ModelError::BadLut(l.name.clone()));
+    }
     // Clip ids are unique across the project: commands find clips by id.
     let mut ids = std::collections::HashSet::new();
     for c in p.sequences.values().flat_map(|s| s.tracks.iter()).flat_map(|t| t.clips.iter()) {

@@ -648,3 +648,94 @@ fn captions_burn_in_or_go_beside() {
     assert!(above == 0 && below > 500, "burnt in at the foot: {above}, {below}");
     assert_eq!(bright("clean.mov"), (0, 0), "a clean picture");
 }
+
+/// A LUT from a file to the pixels: an identity leaves colours alone, a
+/// swap of red and blue swaps them, a curve inverts, and the amount mixes —
+/// in either working space.
+#[test]
+fn luts_do_what_their_files_say() {
+    if std::env::var_os("VE_NO_GPU").is_some() {
+        return eprintln!("skipped: VE_NO_GPU");
+    }
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { force_fallback_adapter: std::env::var_os("VE_GPU_FALLBACK").is_some(), ..Default::default() })) else { return eprintln!("skipped: no GPU") };
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("luts");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cube = |name: &str, f: fn([f32; 3]) -> [f32; 3]| {
+        let mut s = String::from("TITLE \"made for a test\"\nLUT_3D_SIZE 17\n");
+        for i in 0..17usize.pow(3) {
+            let [r, g, b] = f([i % 17, i / 17 % 17, i / 289].map(|k| k as f32 / 16.0));
+            s.push_str(&format!("{r:.6} {g:.6} {b:.6}\n"));
+        }
+        std::fs::write(dir.join(name), s).unwrap();
+    };
+    cube("Same.cube", |c| c);
+    cube("Swap.CUBE", |[r, g, b]| [b, g, r]);
+    std::fs::write(dir.join("Flip.cube"), "LUT_1D_SIZE 2\n1 1 1\n0 0 0\n").unwrap();
+    std::fs::write(dir.join("Bad.cube"), "LUT_3D_SIZE 2\n0 0 0\n").unwrap();
+
+    for space in ["ACEScg", "Linear Rec.709"] {
+        let mut e = Engine::new(platform_headless::platform(&dir, Arc::new(media_ffmpeg::Ffmpeg::new())));
+        e.new_project("t");
+        for f in ["Same.cube", "Swap.CUBE", "Flip.cube"] {
+            e.import_any(dir.join(f).to_str().unwrap()).unwrap();
+        }
+        let why = e.import_any(dir.join("Bad.cube").to_str().unwrap()).unwrap_err().to_string();
+        assert_eq!(why, "Bad.cube: it says it has 8 colours but has 1");
+        assert_eq!(**e.luts(), ["Flip", "Same", "Swap"].map(String::from));
+        let snap = e.snapshot();
+        let mut seq = (**snap.active().unwrap()).clone();
+        seq.format.working_space = space.into();
+        let mut matte = ve_engine::make_generator_clip(e.plugins(), &seq.format, &ve_engine::intrinsic::plugin_ref(ve_engine::intrinsic::COLOR_MATTE), Time::from_seconds(5)).unwrap();
+        let fx = Arc::make_mut(matte.effects.iter_mut().next().unwrap());
+        fx.params.insert("color".into(), Param::Constant(Value::Color([0.8, 0.5, 0.2, 1.0])));
+        let clip = matte.id;
+        Arc::make_mut(&mut seq.tracks[0]).clips.push_back(Arc::new(matte));
+        let id = seq.id;
+        e.execute(ve_engine::Command::Batch { label: String::new(), commands: vec![
+            ve_engine::Command::RemoveSequence { sequence: id },
+            ve_engine::Command::AddSequence { sequence: Arc::new(seq) },
+            ve_engine::Command::SetActiveSequence { sequence: Some(id) },
+        ] }).unwrap();
+        let mut comp = Compositor::new(&device);
+        let mut shot = |e: &Engine| {
+            let snap = e.snapshot();
+            let plan = ve_render::evaluate(snap.active().unwrap(), Time::ZERO, Quality::FULL);
+            let f = ve_engine::frame::resolve(&snap, plan, e.plugins(), e.video(), None);
+            comp.render(&device, &queue, &f.plan, &f.layers, f.seq_size, f.space);
+            assert!(comp.errors.is_empty(), "{:?}", comp.errors);
+            let (w, h, px) = comp.read_output(&device, &queue).unwrap();
+            let i = ((h / 2 * w + w / 2) * 4) as usize;
+            [px[i], px[i + 1], px[i + 2]]
+        };
+        let near = |p: [u8; 3], want: [f32; 3]| assert!((0..3).all(|k| (p[k] as f32 - want[k] * 255.0).abs() <= 1.6), "{space}: {p:?}, wanted {want:?}");
+        near(shot(&e), [0.8, 0.5, 0.2]);
+        e.set_clip_lut(clip, Some("Same")).unwrap();
+        near(shot(&e), [0.8, 0.5, 0.2]);
+        e.set_clip_lut(clip, Some("Swap")).unwrap();
+        near(shot(&e), [0.2, 0.5, 0.8]);
+        e.set_clip_lut(clip, Some("Flip")).unwrap();
+        near(shot(&e), [0.2, 0.5, 0.8]);
+        let snap = e.snapshot();
+        let lut = snap.find_clip(clip).unwrap().2.effects.iter().find(|e| e.plugin.id == ve_engine::intrinsic::LUT).unwrap().clone();
+        assert_eq!(snap.luts.len(), 3, "each one tried is in the project");
+        e.execute(ve_engine::Command::SetEffectParam { clip, effect: lut.id, param: "intensity".into(), value: Some(Param::Constant(Value::Float(0.0))) }).unwrap();
+        near(shot(&e), [0.8, 0.5, 0.2]);
+        e.undo();
+
+        // Saved with the one in use, and shown on a machine without the file.
+        let file = MediaRef(format!("file:{}", dir.join("p.veproj").display()));
+        e.save_as(file.clone()).unwrap();
+        let mut other = Engine::new(platform_headless::platform(dir.join("elsewhere"), Arc::new(media_ffmpeg::Ffmpeg::new())));
+        other.open(file).unwrap();
+        assert!(other.luts().is_empty());
+        assert_eq!(other.snapshot().luts.values().map(|l| l.name.clone()).collect::<Vec<_>>(), ["Flip"]);
+        near(shot(&other), [0.2, 0.5, 0.8]);
+        e.set_clip_lut(clip, None).unwrap();
+        near(shot(&e), [0.8, 0.5, 0.2]);
+        e.undo();
+        near(shot(&e), [0.2, 0.5, 0.8]);
+    }
+}

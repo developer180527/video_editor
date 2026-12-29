@@ -134,7 +134,7 @@ fn plugin_wgsl_runs_as_an_effect() {
     let name = lib.name().to_string();
     let fx = ve_plugin_host::native::load(Arc::from(lib), Some(&name)).unwrap().remove(0);
     let mut l = layer(gray(64, 36, 16), 100.0, 1.0); // black…
-    l.effects.push(GpuEffect { key: fx.plugin.id.clone(), wgsl: fx.wgsl.unwrap().into(), params: vec![[1.0, 0.0, 0.0, 0.0]], time: 0.0, mips: true });
+    l.effects.push(GpuEffect { key: fx.plugin.id.clone(), wgsl: fx.wgsl.unwrap().into(), params: vec![[1.0, 0.0, 0.0, 0.0]], time: 0.0, mips: true, table: None });
     let mut c = Compositor::new(&device);
     c.render(&device, &queue, &plan(64, 36), &[l], (64, 36), WorkingSpace::LinearRec709);
     assert!(c.errors.is_empty(), "{:?}", c.errors);
@@ -333,7 +333,7 @@ fn the_grade_effect_compiles_and_grades() {
             params[index(id)][0] = *v;
         }
         let mut l = layer(gray(64, 36, 126), 100.0, 1.0);
-        l.effects.push(GpuEffect { key: "grade".into(), wgsl: info.wgsl.clone().unwrap().into(), params, time: 0.0, mips: true });
+        l.effects.push(GpuEffect { key: "grade".into(), wgsl: info.wgsl.clone().unwrap().into(), params, time: 0.0, mips: true, table: None });
         let mut c = Compositor::new(&device);
         c.render(&device, &queue, &plan(64, 36), &[l], (64, 36), WorkingSpace::AcesCg);
         assert!(c.errors.is_empty(), "{:?}", c.errors);
@@ -418,7 +418,7 @@ fn a_picked_colour_comes_back_unchanged() {
     for space in [WorkingSpace::AcesCg, WorkingSpace::LinearRec709] {
         for (picked, expect) in [([0.5, 0.5, 0.5, 1.0], [128, 128, 128]), ([0.8, 0.3, 0.1, 1.0], [204, 77, 26])] {
             let mut l = layer(gray(64, 36, 16), 100.0, 1.0);
-            l.effects.push(GpuEffect { key: "fill".into(), wgsl: fill.into(), params: vec![display_color_to_working(picked, space)], time: 0.0, mips: true });
+            l.effects.push(GpuEffect { key: "fill".into(), wgsl: fill.into(), params: vec![display_color_to_working(picked, space)], time: 0.0, mips: true, table: None });
             let mut c = Compositor::new(&device);
             c.render(&device, &queue, &plan(64, 36), &[l], (64, 36), space);
             assert!(c.errors.is_empty(), "{:?}", c.errors);
@@ -452,7 +452,7 @@ fn halves(w: u32, h: u32) -> Arc<VideoFrame> {
 
 fn probe(key: &str, body: &str) -> GpuEffect {
     let wgsl = format!("@fragment\nfn effect(i: EffectIn) -> @location(0) vec4<f32> {{\n    {body}\n}}\n");
-    GpuEffect { key: key.into(), wgsl: wgsl.into(), params: vec![], time: 0.0, mips: true }
+    GpuEffect { key: key.into(), wgsl: wgsl.into(), params: vec![], time: 0.0, mips: true, table: None }
 }
 
 /// `scale` is texels per full-quality pixel of the picture being drawn.
@@ -537,4 +537,88 @@ fn warmed_effect_shaders_are_shared() {
     assert!(c.errors.is_empty(), "{:?}", c.errors);
     assert_eq!(px(&c.read_output(&device, &queue).unwrap(), 32, 18)[0], 255);
     assert!(Arc::ptr_eq(&pipes, &c.pipelines()));
+}
+
+/// Twice as bright, wherever there is anything.
+fn double() -> GpuEffect {
+    probe("double", "let s = textureSampleLevel(source, source_sampler, i.uv, 0.0); return vec4<f32>(s.rgb * 2.0, s.a);")
+}
+
+/// An adjustment layer over a 64×36 sequence.
+fn adjustment(effects: Vec<GpuEffect>) -> RenderLayer {
+    RenderLayer { source: LayerSource::Backdrop, effects, size: (64, 36), ..layer(gray(64, 36, 0), 100.0, 1.0) }
+}
+
+/// An adjustment layer's effects work on what is under it, only there, only
+/// where it lies, and by its opacity; what is above it is left alone.
+#[test]
+fn adjustment_layers_adjust_what_is_under_them() {
+    let Some((device, queue)) = gpu() else { return eprintln!("skipped: no GPU") };
+    let mut c = Compositor::new(&device);
+    let mut shot = |layers: &[RenderLayer]| {
+        c.render(&device, &queue, &plan(64, 36), layers, (64, 36), WorkingSpace::LinearRec709);
+        assert!(c.errors.is_empty(), "{:?}", c.errors);
+        c.read_output(&device, &queue).unwrap()
+    };
+    // Display values: twice the light is 2^(1/2.4) times the signal.
+    let under = || layer(gray(64, 36, 100), 100.0, 1.0);
+    let base = px(&shot(&[under()]), 32, 18)[1] as f32;
+    let near = |p: [u8; 4], light: f32| {
+        let want = base * light.powf(1.0 / 2.4);
+        assert!((p[1] as f32 - want).abs() <= 1.5 && p[0] == p[1] && p[3] == 255, "{p:?}, wanted {want}");
+    };
+    near(px(&shot(&[under(), adjustment(vec![double()])]), 32, 18), 2.0);
+    // With nothing to do, nothing changes; half opaque, half the change.
+    near(px(&shot(&[under(), adjustment(vec![])]), 32, 18), 1.0);
+    near(px(&shot(&[under(), RenderLayer { opacity: 0.5, ..adjustment(vec![double()]) }]), 32, 18), 1.5);
+    // Cropped to its left half, the right is as it was. The picture under it
+    // stays where it is when the layer is moved.
+    let mut half = adjustment(vec![double()]);
+    half.motion.crop[2] = 50.0;
+    let img = shot(&[under(), half.clone()]);
+    near(px(&img, 10, 18), 2.0);
+    near(px(&img, 54, 18), 1.0);
+    half.motion.position[0] += 32.0;
+    let img = shot(&[under(), half]);
+    near(px(&img, 10, 18), 1.0);
+    near(px(&img, 54, 18), 2.0);
+    // Two of them add up; a small clip above is not touched.
+    let above = RenderLayer { motion: Motion { scale: 25.0, ..under().motion }, ..under() };
+    let img = shot(&[under(), adjustment(vec![double()]), adjustment(vec![double()]), above]);
+    near(px(&img, 4, 4), 4.0);
+    near(px(&img, 32, 18), 1.0);
+    // Where nothing is under it there is nothing to adjust.
+    let small = RenderLayer { motion: Motion { scale: 25.0, ..under().motion }, ..under() };
+    let img = shot(&[small, adjustment(vec![double()])]);
+    assert_eq!(px(&img, 2, 2), [0, 0, 0, 255]);
+    near(px(&img, 32, 18), 2.0);
+    // In a nest it adjusts the nest, not the film.
+    let nest = RenderLayer { source: LayerSource::Nested(Box::new(NestedLayers { width: 64, height: 36, seq_size: (64, 36), layers: vec![small_under(), adjustment(vec![double()])] })), ..under() };
+    let img = shot(&[under(), nest]);
+    near(px(&img, 4, 4), 1.0);
+    near(px(&img, 32, 18), 2.0);
+
+    fn small_under() -> RenderLayer {
+        let u = layer(gray(64, 36, 100), 100.0, 1.0);
+        RenderLayer { motion: Motion { scale: 25.0, ..u.motion }, ..u }
+    }
+}
+
+/// A dissolve into an adjustment layer brings its change in little by
+/// little, over the picture under it, which never fades.
+#[test]
+fn adjustment_layers_fade_in() {
+    let Some((device, queue)) = gpu() else { return eprintln!("skipped: no GPU") };
+    let dissolve = ve_plugin_host::intrinsic::all().into_iter().find(|i| i.plugin.id == ve_plugin_host::intrinsic::DISSOLVE).unwrap();
+    let mut c = Compositor::new(&device);
+    let mut at = |progress: f32, self_incoming: bool| {
+        let effect = GpuEffect { key: "dissolve".into(), wgsl: dissolve.wgsl.clone().unwrap().into(), params: vec![], time: 0.0, mips: false, table: None };
+        let fading = RenderLayer { transition: Some(Box::new(RenderTransition { effect, progress, incoming: None, self_incoming })), ..adjustment(vec![double()]) };
+        c.render(&device, &queue, &plan(64, 36), &[layer(gray(64, 36, 100), 100.0, 1.0), fading], (64, 36), WorkingSpace::LinearRec709);
+        assert!(c.errors.is_empty(), "{:?}", c.errors);
+        px(&c.read_output(&device, &queue).unwrap(), 32, 18)[1] as f32
+    };
+    let (none, half, all) = (at(0.0, true), at(0.5, true), at(1.0, true));
+    assert!((all / none - 2f32.powf(1.0 / 2.4)).abs() < 0.02 && (half / none - 1.5f32.powf(1.0 / 2.4)).abs() < 0.02, "{none} {half} {all}");
+    assert!((at(0.25, false) / none - 1.75f32.powf(1.0 / 2.4)).abs() < 0.02, "and out again");
 }

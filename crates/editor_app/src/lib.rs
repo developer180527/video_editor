@@ -176,6 +176,10 @@ impl ShellApp for App {
                     self.pick = None;
                     FileDialog::OpenMedia
                 }
+                HostRequest::AddLuts => {
+                    self.pick = None;
+                    FileDialog::OpenLuts
+                }
                 HostRequest::AddFonts => {
                     self.pick = None;
                     FileDialog::OpenFonts
@@ -238,7 +242,7 @@ impl ShellApp for App {
         }
         let e = &self.ui.engine;
         match dialog {
-            FileDialog::OpenMedia | FileDialog::OpenFonts => e.import(paths.iter().map(|p| p.to_string_lossy().into_owned()).collect()),
+            FileDialog::OpenMedia | FileDialog::OpenFonts | FileDialog::OpenLuts => e.import(paths.iter().map(|p| p.to_string_lossy().into_owned()).collect()),
             FileDialog::OpenProject => e.open(file_ref(&paths[0])),
             FileDialog::SaveMedia { .. } => self.ui.start_export(&paths[0]),
             FileDialog::SaveProject { .. } => {

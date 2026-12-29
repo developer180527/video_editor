@@ -18,6 +18,11 @@ pub const CROSSFADE: &str = "ve.crossfade";
 pub const COLOR_MATTE: &str = "ve.color";
 pub const BARS: &str = "ve.bars";
 pub const TITLE: &str = "ve.title";
+/// A clip whose picture is everything under it, for its effects to work on.
+pub const ADJUSTMENT: &str = "ve.adjustment";
+/// A colour table from a file. Which one is its `lut` parameter, a key into
+/// the project's (not offered as a control: it is chosen by name).
+pub const LUT: &str = "ve.lut";
 /// The Color panel's grade: basic correction, creative, colour wheels.
 pub const GRADE: &str = "ve.grade";
 
@@ -94,6 +99,63 @@ fn effect(i: EffectIn) -> @location(0) vec4<f32> {
     let sat = v[8].x / 100.0 * (1.0 + v[9].x / 100.0 * (1.0 - chroma));
     c = max(vec3<f32>(l) + (c - vec3<f32>(l)) * sat, vec3<f32>(0.0));
     return vec4<f32>(c * a, a);
+}
+"#;
+
+/// A colour table, looked up in display colours (Rec.709, gamma 2.4) — which
+/// for log footage are the camera's own code values, so both creative looks
+/// and camera conversions get what they were made for. The table is
+/// `source_b`: a cube's blue slices side by side, or three curves in a row.
+/// `values`: 0 the amount; 1 the size, and whether it is curves; 2 and 3 the
+/// domain; 4–6 the working space to Rec.709, by columns; 7–9 the way back.
+const LUT_WGSL: &str = r#"
+fn lut_entry(p: vec3<i32>, n: i32) -> vec3<f32> {
+    return textureLoad(source_b, vec2<i32>(p.z * n + p.x, p.y), 0).rgb;
+}
+// Tetrahedral: greys mix only greys, so a neutral ramp stays neutral.
+fn lut_cube(x: vec3<f32>, n: i32) -> vec3<f32> {
+    let s = x * f32(n - 1);
+    let a = min(vec3<i32>(s), vec3<i32>(n - 2));
+    let f = s - vec3<f32>(a);
+    let lo = lut_entry(a, n);
+    let hi = lut_entry(a + vec3<i32>(1), n);
+    // From one corner to the other along the largest fraction first.
+    var first = vec3<i32>(0, 0, 1);
+    if (f.r >= f.g && f.r >= f.b) { first = vec3<i32>(1, 0, 0); } else if (f.g >= f.b) { first = vec3<i32>(0, 1, 0); }
+    var last = vec3<i32>(1, 0, 0);
+    if (f.b <= f.r && f.b <= f.g) { last = vec3<i32>(0, 0, 1); } else if (f.g <= f.r) { last = vec3<i32>(0, 1, 0); }
+    let m1 = lut_entry(a + first, n);
+    let m2 = lut_entry(a + vec3<i32>(1) - last, n);
+    let big = max(f.r, max(f.g, f.b));
+    let small = min(f.r, min(f.g, f.b));
+    let mid = f.r + f.g + f.b - big - small;
+    return lo * (1.0 - big) + m1 * (big - mid) + m2 * (mid - small) + hi * small;
+}
+fn lut_curve(x: vec3<f32>, n: i32) -> vec3<f32> {
+    let s = x * f32(n - 1);
+    let a = min(vec3<i32>(s), vec3<i32>(n - 2));
+    let f = s - vec3<f32>(a);
+    let e = vec3<i32>(1);
+    let b = a + e;
+    let lo = vec3<f32>(textureLoad(source_b, vec2<i32>(a.r, 0), 0).r, textureLoad(source_b, vec2<i32>(a.g, 0), 0).g, textureLoad(source_b, vec2<i32>(a.b, 0), 0).b);
+    let hi = vec3<f32>(textureLoad(source_b, vec2<i32>(b.r, 0), 0).r, textureLoad(source_b, vec2<i32>(b.g, 0), 0).g, textureLoad(source_b, vec2<i32>(b.b, 0), 0).b);
+    return mix(lo, hi, f);
+}
+@fragment
+fn effect(i: EffectIn) -> @location(0) vec4<f32> {
+    let s = textureSampleLevel(source, source_sampler, i.uv, 0.0);
+    if (s.a <= 0.0) { return s; }
+    let v = params.values;
+    let c = s.rgb / s.a;
+    let to_display = mat3x3<f32>(v[4].xyz, v[5].xyz, v[6].xyz);
+    let to_working = mat3x3<f32>(v[7].xyz, v[8].xyz, v[9].xyz);
+    let encoded = pow(max(to_display * c, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.4));
+    let x = clamp((encoded - v[2].rgb) / (v[3].rgb - v[2].rgb), vec3<f32>(0.0), vec3<f32>(1.0));
+    let n = i32(v[1].x);
+    var y = vec3<f32>(0.0);
+    if (v[1].y > 0.5) { y = lut_curve(x, n); } else { y = lut_cube(x, n); }
+    let looked = to_working * pow(max(y, vec3<f32>(0.0)), vec3<f32>(2.4));
+    return vec4<f32>(mix(c, looked, clamp(v[0].x / 100.0, 0.0, 1.0)) * s.a, s.a);
 }
 "#;
 
@@ -236,6 +298,12 @@ pub fn all() -> Vec<EffectInfo> {
                 p("gain_level", "Highlights Level", Float, -1.0, 1.0, [0.0; 4]),
             ])
         },
+        EffectInfo {
+            implementation: Implementation::ShaderOnly,
+            wgsl: Some(LUT_WGSL.into()),
+            ..info(LUT, "LUT", "Color Correction", vec![p("intensity", "Intensity", Float, 0.0, 100.0, [100.0, 0.0, 0.0, 0.0])])
+        },
+        generator(ADJUSTMENT, "Adjustment Layer", vec![]),
         generator(COLOR_MATTE, "Color Matte", vec![p("color", "Color", Color, 0.0, 1.0, [0.5, 0.5, 0.5, 1.0])]),
         generator(BARS, "Bars", vec![]),
         generator(TITLE, "Title", vec![
