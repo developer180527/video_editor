@@ -802,15 +802,20 @@ impl EngineClient {
     /// Queue an export of the active sequence as it is now, its captions in
     /// the picture as the monitor shows them.
     pub fn queue_export(&self, preset: crate::ExportPreset, out: MediaRef) -> crate::JobId {
-        self.queue_export_with(preset, out, crate::ExportCaptions::Burn)
+        self.queue_export_with(preset, Default::default(), out, crate::ExportCaptions::Burn)
     }
 
-    /// [`Self::queue_export`], with a choice of what becomes of the captions.
-    pub fn queue_export_with(&self, preset: crate::ExportPreset, out: MediaRef, captions: crate::ExportCaptions) -> crate::JobId {
+    /// [`Self::queue_export`], with a choice of its colour, and of what
+    /// becomes of the captions.
+    pub fn queue_export_with(&self, preset: crate::ExportPreset, color: crate::ExportColor, out: MediaRef, captions: crate::ExportCaptions) -> crate::JobId {
         let p = self.published();
         let name = self.platform.storage.display_name(&out);
         let seq = p.snapshot.active().map(|s| s.name.clone()).unwrap_or_default();
-        self.jobs.add(name, format!("{seq} · {}", preset.label()), crate::JobKind::Export { project: p.snapshot, plugins: p.plugins, preset, out, captions })
+        let mut detail = format!("{seq} · {}", preset.label());
+        if color != Default::default() {
+            detail.push_str(&format!(" · {}", color.label()));
+        }
+        self.jobs.add(name, detail, crate::JobKind::Export { project: p.snapshot, plugins: p.plugins, preset, color, out, captions })
     }
 
     /// Queue a proxy of each of `assets` (those with a picture), `height` tall.

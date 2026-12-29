@@ -710,3 +710,72 @@ fn masks_cover_the_same_at_any_size() {
     assert!(px(&img, 28, 18)[1] > px(&img, 36, 18)[1] + 20, "{:?} {:?}", px(&img, 28, 18), px(&img, 36, 18));
     assert_eq!(px(&img, 2, 2), px(&img, 28, 18));
 }
+
+/// HDR out: PQ and HLG footage leave as the numbers they came in as, above
+/// white too; white is at 203 cd/m² whatever it came from; and the monitor
+/// is as it was.
+#[test]
+fn hdr_goes_through_untouched() {
+    use ve_ports::OutputColor;
+    let Some((device, queue)) = gpu() else { return eprintln!("skipped: no GPU") };
+    // Flat patches of full-range 16-bit… as P010, 8 wide each: R'G'B' to 2020
+    // YCbCr, limited range.
+    let patches = [[0.1f64, 0.1, 0.1], [0.58, 0.58, 0.58], [0.75, 0.75, 0.75], [0.7, 0.4, 0.3], [0.3, 0.5, 0.7], [0.72, 0.7, 0.35], [0.0, 0.0, 0.0], [0.65, 0.65, 0.65]];
+    let (w, h) = (patches.len() as u32 * 8, 8u32);
+    let frame = |transfer: &str| {
+        let ten = |v: f64| ((v.round() as u16) << 6).to_le_bytes();
+        let (mut luma, mut chroma) = (Vec::new(), Vec::new());
+        for y in 0..h {
+            for x in 0..w {
+                let [r, g, b] = patches[x as usize / 8];
+                let l = 0.2627 * r + 0.6780 * g + 0.0593 * b;
+                luma.extend(ten(64.0 + 876.0 * l));
+                if y % 2 == 0 && x % 2 == 0 {
+                    chroma.extend(ten(512.0 + 896.0 * (b - l) / 1.8814));
+                    chroma.extend(ten(512.0 + 896.0 * (r - l) / 1.4746));
+                }
+            }
+        }
+        let color = ColorTags { primaries: "bt2020".into(), transfer: transfer.into(), matrix: "bt2020nc".into(), full_range: false };
+        let data = FrameData::Cpu { planes: vec![luma, chroma], strides: vec![w as usize * 2; 2] };
+        Arc::new(VideoFrame { pts: Time::ZERO, duration: Time::from_seconds(1), width: w, height: h, format: PixelFormat::P010, color, data })
+    };
+    let shot = |f: Arc<VideoFrame>, color: OutputColor, space: WorkingSpace| {
+        let mut l = layer(f, 100.0, 1.0);
+        l.motion.position = [w as f32 / 2.0, h as f32 / 2.0];
+        let mut c = Compositor::new(&device);
+        c.set_deep_output(true);
+        c.set_output_color(color);
+        c.render(&device, &queue, &plan(w, h), &[l], (w, h), space);
+        assert!(c.errors.is_empty(), "{:?}", c.errors);
+        let (_, _, px) = c.read_output(&device, &queue).unwrap();
+        (0..patches.len()).map(|i| {
+            let at = ((4 * w as usize) + i * 8 + 4) * 8;
+            [0, 2, 4].map(|k| u16::from_le_bytes([px[at + k], px[at + k + 1]]) as f64 / 65535.0)
+        }).collect::<Vec<_>>()
+    };
+    let near = |got: &[[f64; 3]], want: &[[f64; 3]], what: &str| {
+        for (a, b) in got.iter().zip(want) {
+            assert!(a.iter().zip(b).all(|(x, y)| (x - y).abs() < 0.004), "{what}: {a:.3?}, wanted {b:.3?}\n{got:.3?}");
+        }
+    };
+    for space in [WorkingSpace::AcesCg, WorkingSpace::LinearRec709] {
+        near(&shot(frame("smpte2084"), OutputColor::Pq, space), &patches, "PQ to PQ");
+        near(&shot(frame("arib-std-b67"), OutputColor::Hlg, space), &patches, "HLG to HLG");
+        // From one to the other: greys by the standard's own table. HLG 0.75
+        // is 203 cd/m², PQ 0.581.
+        let pq = shot(frame("arib-std-b67"), OutputColor::Pq, space);
+        assert!((pq[2][0] - 0.5807).abs() < 0.003, "{:?}", pq[2]);
+        let hlg = shot(frame("smpte2084"), OutputColor::Hlg, space);
+        assert!((hlg[1][0] - 0.75).abs() < 0.006, "{:?}", hlg[1]);
+        // PQ 0.75 is 983 cd/m²: all but the top of HLG. It keeps its order.
+        assert!(hlg[2][0] > 0.99 && hlg[7][0] < hlg[2][0] && hlg[1][0] < hlg[7][0], "{hlg:.3?}");
+    }
+    // Ordinary white is reference white; the monitor's own is unchanged.
+    let white = || gray(w, h, 235);
+    assert!((shot(white(), OutputColor::Pq, WorkingSpace::AcesCg)[3][1] - 0.5807).abs() < 0.003);
+    assert!((shot(white(), OutputColor::Hlg, WorkingSpace::AcesCg)[3][1] - 0.75).abs() < 0.003);
+    assert!(shot(white(), OutputColor::Rec709, WorkingSpace::AcesCg)[3][1] > 0.998);
+    let sdr = shot(frame("smpte2084"), OutputColor::Rec709, WorkingSpace::AcesCg);
+    assert!((0.95..1.0).contains(&sdr[1][0]) && sdr[2][0] > 0.999, "highlights roll off to white: {sdr:.3?}");
+}

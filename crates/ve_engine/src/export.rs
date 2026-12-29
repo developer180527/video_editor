@@ -14,7 +14,7 @@ use std::time::Duration;
 use ve_media::{Mixer, VideoPool};
 use ve_model::{MediaRef, Project, Snapshot, Track, TrackKind};
 use ve_plugin_host::Registry;
-use ve_ports::{AudioBlock, ColorTags, EncoderSettings, FrameData, PixelFormat, Platform, Storage, VideoFrame};
+use ve_ports::{AudioBlock, ColorTags, EncoderSettings, FrameData, OutputColor, PixelFormat, Platform, Storage, VideoFrame};
 use ve_render::{Compositor, Quality};
 use ve_time::{Time, TimeRange};
 
@@ -120,6 +120,11 @@ impl ExportPreset {
         Some((pixels * per_pixel) as u64)
     }
 
+    /// Whether it can hold HDR: ten bits or more.
+    pub fn holds_hdr(self) -> bool {
+        matches!(self.codec(), "hevc" | "prores")
+    }
+
     /// One line for the export dialog: what this preset makes of a
     /// `width`×`height` sequence at `fps`.
     pub fn summary(self, width: u32, height: u32, fps: f64) -> String {
@@ -130,6 +135,31 @@ impl ExportPreset {
         match self {
             ExportPreset::ProRes4444 => "10-bit 4:4:4, intra-frame: large files.".into(),
             _ => "10-bit 4:2:2, intra-frame: large files, light to edit.".into(),
+        }
+    }
+}
+
+/// The colour an export is made in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExportColor(pub OutputColor);
+
+impl ExportColor {
+    pub const ALL: [ExportColor; 3] = [ExportColor(OutputColor::Rec709), ExportColor(OutputColor::Hlg), ExportColor(OutputColor::Pq)];
+
+    pub fn label(self) -> &'static str {
+        match self.0 {
+            OutputColor::Rec709 => "Standard (Rec.709)",
+            OutputColor::Hlg => "HDR (HLG)",
+            OutputColor::Pq => "HDR10 (PQ)",
+        }
+    }
+
+    /// Who it is for.
+    pub fn about(self) -> &'static str {
+        match self.0 {
+            OutputColor::Rec709 => "For every screen. Highlights of HDR footage are rolled off to white, as the monitor shows them.",
+            OutputColor::Hlg => "For phones, YouTube and broadcast. Also fair on screens without HDR. Highlights go up to 1000 cd/m².",
+            OutputColor::Pq => "For HDR televisions, streaming and mastering. Highlights are kept at their exact brightness.",
         }
     }
 }
@@ -390,7 +420,7 @@ pub fn start(
     importer: Option<Arc<dyn ve_render::TextureImporter>>,
 ) -> Arc<ExportState> {
     let state = ExportState::new(&project, &platform, &out);
-    launch(state.clone(), project, platform, registry, gpu, preset, out, importer, Box::new(|| {}));
+    launch(state.clone(), project, platform, registry, gpu, preset, ExportColor::default(), out, importer, Box::new(|| {}));
     state
 }
 
@@ -404,6 +434,7 @@ pub(crate) fn launch(
     registry: Arc<Registry>,
     gpu: (wgpu::Device, wgpu::Queue),
     preset: ExportPreset,
+    color: ExportColor,
     out: MediaRef,
     importer: Option<Arc<dyn ve_render::TextureImporter>>,
     done: Box<dyn FnOnce() + Send>,
@@ -425,7 +456,7 @@ pub(crate) fn launch(
             };
             // A panic in here (a GPU validation error, a codec bug) must still
             // end the export, or whoever shows its progress waits forever.
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&project, &platform, &registry, &decoders, &gpu, preset, &out, &st, importer)))
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&project, &platform, &registry, &decoders, &gpu, preset, color, &out, &st, importer)))
                 .unwrap_or_else(|p| {
                     let why = p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()));
                     Err(format!("export failed unexpectedly: {}", why.unwrap_or_default()))
@@ -457,6 +488,7 @@ fn run(
     decoders: &dyn Fn() -> Arc<VideoPool>,
     (device, queue): &(wgpu::Device, wgpu::Queue),
     preset: ExportPreset,
+    color: ExportColor,
     out: &MediaRef,
     state: &ExportState,
     importer: Option<Arc<dyn ve_render::TextureImporter>>,
@@ -471,7 +503,11 @@ fn run(
     let mut awake = keep_awake();
     let mut pool = Some(decoders());
     let f = &seq.format;
+    if color.0.is_hdr() && !preset.holds_hdr() {
+        return Err(format!("{} cannot hold HDR: choose HEVC or ProRes.", preset.label()));
+    }
     let settings = EncoderSettings {
+        color: color.0,
         video_codec: preset.codec().into(),
         audio_codec: "aac".into(),
         container: preset.extension().into(),
@@ -500,6 +536,7 @@ fn run(
     // 16 bits per channel out of the compositor: 10-bit codecs get 10 real
     // bits, 8-bit ones are rounded from the full picture, not the monitor's.
     comp.set_deep_output(true);
+    comp.set_output_color(color.0);
     let mut mixer = Mixer::new(platform.storage.clone(), platform.media.clone(), SAMPLE_RATE);
     if let Some(p) = registry.audio_plugins() {
         mixer.set_plugins(p);

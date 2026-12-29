@@ -144,8 +144,29 @@ pub trait AudioDecoder: Send {
     fn next_block(&mut self) -> Result<Option<AudioBlock>, MediaError>;
 }
 
+/// The signal a picture leaves as: how its numbers stand for light.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OutputColor {
+    /// Standard dynamic range: Rec.709, gamma 2.4.
+    #[default]
+    Rec709,
+    /// HDR, Rec.2100 HLG: relative to the screen's own brightness, and fair
+    /// to look at on an SDR one.
+    Hlg,
+    /// HDR, Rec.2100 PQ ("HDR10"): each number is an absolute brightness.
+    Pq,
+}
+
+impl OutputColor {
+    pub fn is_hdr(self) -> bool {
+        self != OutputColor::Rec709
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct EncoderSettings {
+    /// What the frames given are, and the file says it is.
+    pub color: OutputColor,
     /// e.g. "h264", "hevc", "prores".
     pub video_codec: String,
     pub audio_codec: String,

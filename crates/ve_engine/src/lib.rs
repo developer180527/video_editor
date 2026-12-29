@@ -49,7 +49,7 @@ pub use ve_render::{FramePlan, Quality, TextureImporter};
 pub use frame::Frame;
 pub use viewer::{SourceView, Viewer};
 pub use captions::CaptionFormat;
-pub use export::{ExportCaptions, ExportPreset, ExportState};
+pub use export::{ExportCaptions, ExportColor, ExportPreset, ExportState};
 pub use jobs::{JobContext, JobId, JobInfo, JobKind, JobState, Jobs};
 pub use proxy::proxy_size;
 pub use recovery::Recoverable;

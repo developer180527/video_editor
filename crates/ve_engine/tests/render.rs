@@ -617,7 +617,7 @@ fn captions_burn_in_or_go_beside() {
     client.enable_jobs(gpu, None);
     let out = |n: &str| MediaRef(format!("file:{}", dir.join(n).display()));
     let burnt = client.queue_export(ExportPreset::ProResMov, out("burnt.mov"));
-    let clean = client.queue_export_with(ExportPreset::ProResMov, out("clean.mov"), ExportCaptions::File(CaptionFormat::Srt));
+    let clean = client.queue_export_with(ExportPreset::ProResMov, Default::default(), out("clean.mov"), ExportCaptions::File(CaptionFormat::Srt));
     wait_idle(client.jobs());
     let job = |id| client.jobs().list().into_iter().find(|j| j.id == id).unwrap();
     assert_eq!((job(burnt).state, job(clean).state), (JobState::Done, JobState::Done));
@@ -1113,4 +1113,54 @@ fn timelines_go_out_and_come_back() {
     let before = other.snapshot();
     assert!(other.import_any(dir.join("bad.xml").to_str().unwrap()).unwrap_err().to_string().contains("damaged"));
     assert_eq!(before, other.snapshot());
+}
+
+/// HLG footage exported as HDR keeps its highlights, titles at normal white;
+/// exported as ever, they roll off to white. H.264 says it cannot.
+#[test]
+fn hdr_footage_exports_as_hdr() {
+    // Left to right: HLG 0.5, 0.75 (white) and 0.95 (a highlight).
+    let bars = "color=gray:size=320x180:rate=25:duration=1,format=yuv422p10le,geq=lum='64+876*if(lt(X,107),0.5,if(lt(X,214),0.75,0.95))':cb=512:cr=512";
+    let Some(src) = generated("hlg_bars.mov", &["-f", "lavfi", "-i", bars, "-vf", "setparams=color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc:range=tv", "-c:v", "prores_ks", "-profile:v", "3", "-color_primaries", "bt2020", "-color_trc", "arib-std-b67", "-colorspace", "bt2020nc"]) else { return eprintln!("skipped: no ffmpeg CLI") };
+    let Some((client, dir, gpu)) = queue_setup("hdr") else { return eprintln!("skipped: no GPU") };
+    client.import(vec![src.to_string_lossy().into_owned()]);
+    let until = |f: &dyn Fn() -> bool| {
+        let since = std::time::Instant::now();
+        while !f() {
+            assert!(since.elapsed() < Duration::from_secs(30), "{:?}", client.drain_events());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    until(&|| client.snapshot().assets.len() == 2);
+    let snap = client.snapshot();
+    let a = snap.assets.values().find(|a| a.name == "hlg_bars.mov").unwrap().clone();
+    let seq = snap.active().unwrap().clone();
+    let c = make_clip(&client.plugins(), &seq.format, &a, TrackKind::Video, Time::from_seconds(1), None);
+    client.execute(edit::overwrite(&snap, seq.id, Time::ZERO, &[(seq.tracks[0].id, Arc::new(c))]).unwrap());
+    let marks = Marks { out_point: Some(Time::from_seconds_f64(0.2)), ..Default::default() };
+    client.execute(ve_engine::Command::SetMarks { owner: MarksOwner::Sequence(seq.id), marks });
+    until(&|| client.snapshot().active().unwrap().marks.out_point.is_some());
+    client.enable_jobs(gpu, None);
+    let out = |n: &str| MediaRef(format!("file:{}", dir.join(n).display()));
+    let made: Vec<_> = ExportColor::ALL.iter().enumerate().map(|(i, c)| client.queue_export_with(ExportPreset::ProResMov, *c, out(&format!("{i}.mov")), ExportCaptions::Burn)).collect();
+    let refused = client.queue_export_with(ExportPreset::H264Mp4, ExportColor::ALL[1], out("no.mp4"), ExportCaptions::Burn);
+    wait_idle(client.jobs());
+    let state = |id| client.jobs().list().into_iter().find(|j| j.id == id).unwrap().state;
+    assert!(matches!(state(refused), JobState::Failed(why) if why.contains("cannot hold HDR")));
+    assert!(!dir.join("no.mp4").exists());
+    // The signal of each bar, 0 to 1.
+    let bars = |i: usize| {
+        assert_eq!(state(made[i]), JobState::Done);
+        let file = ve_ports::Resolved { path: Some(dir.join(format!("{i}.mov"))), guard: Box::new(()) };
+        let f = ve_ports::MediaBackend::open_video(&media_ffmpeg::Ffmpeg::new(), &file).unwrap().next_frame().unwrap().unwrap();
+        let cpu = f.data.cpu().unwrap();
+        let at = |x: usize| { let i = 540 * cpu.strides[0] + x * 2; ((u16::from_le_bytes([cpu.planes[0][i], cpu.planes[0][i + 1]]) >> 6) as f64 - 64.0) / 876.0 };
+        (f.color.transfer.clone(), [320, 960, 1600].map(at))
+    };
+    let near = |got: [f64; 3], want: [f64; 3]| got.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.008);
+    let (sdr, hlg, pq) = (bars(0), bars(1), bars(2));
+    assert!(hlg.0 == "arib-std-b67" && near(hlg.1, [0.5, 0.75, 0.95]), "{hlg:?}");
+    // 0.95 is 763 cd/m²: PQ 0.7235; and 0.5 is 50.7: PQ 0.4417.
+    assert!(pq.0 == "smpte2084" && near(pq.1, [0.4417, 0.5807, 0.7235]), "{pq:?}");
+    assert!(sdr.0 == "bt709" && sdr.1[1] > 0.95 && sdr.1[2] > 0.99, "{sdr:?}");
 }

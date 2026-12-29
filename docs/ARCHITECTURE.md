@@ -287,6 +287,16 @@ count from a file's first frame; its timecode is added and taken off at the
 edge, as each format counts. Nothing is dropped silently: what a format cannot
 say, or we cannot read, comes back as notes for the user.
 
+### D27. HDR is a choice of output, not of project
+The working space has always held light above white (1.0 is 203 cd/m², BT.2408
+reference white). Only two passes know the output: the decode pass, which rolls
+HDR footage's highlights off to white for an SDR output and leaves them for an
+HDR one, and the display pass, which writes Rec.709, HLG or PQ (BT.2100). So an
+HDR export needs no setting on the sequence, SDR output is unchanged, and
+PQ-to-PQ and HLG-to-HLG come out as they went in. PQ files carry the peak and
+average brightness measured from their frames, written with the index at the
+end. The monitor shows SDR.
+
 ## Phases
 
 | Phase | Done when (on desktop **and** iPad) |

@@ -25,7 +25,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use ve_ports::{CpuPlanes, FrameData, PixelFormat, VideoFrame};
+use ve_ports::{CpuPlanes, FrameData, PixelFormat, VideoFrame, OutputColor};
 
 use crate::FramePlan;
 
@@ -232,7 +232,8 @@ struct Decode {
     p0: vec4<f32>,
     p1: vec4<f32>,
     p2: vec4<f32>,
-    // x: texels per side averaged into each pixel (fs_decode_box).
+    // x: texels per side averaged into each pixel (fs_decode_box);
+    // y: 1 to keep highlights above white (the output is HDR).
     boxf: vec4<f32>,
 };
 "#;
@@ -296,7 +297,7 @@ fn to_working(luma_code: f32, chroma_code: vec2<f32>) -> vec3<f32> {
     let encoded = clamp(m * vec3<f32>(y, c.x, c.y), vec3<f32>(0.0), vec3<f32>(1.0));
     let p = mat3x3<f32>(d.p0.xyz, d.p1.xyz, d.p2.xyz);
     var lin = p * to_linear(encoded, d.range.w);
-    if (d.range.w > 1.5 && d.range.w < 3.5) {
+    if (d.range.w > 1.5 && d.range.w < 3.5 && d.boxf.y < 0.5) {
         lin = vec3<f32>(shoulder(lin.r), shoulder(lin.g), shoulder(lin.b));
     }
     return lin;
@@ -468,7 +469,8 @@ const MASK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R16Float;
 
 const DISPLAY: &str = r#"
 struct Display {
-    // Columns of the working → Rec.709 matrix.
+    // Columns of the working → output primaries matrix; w0.w: 0 for
+    // Rec.709, 1 for HLG, 2 for PQ.
     w0: vec4<f32>,
     w1: vec4<f32>,
     w2: vec4<f32>,
@@ -477,10 +479,34 @@ struct Display {
 @group(0) @binding(1) var work: texture_2d<f32>;
 @group(0) @binding(2) var samp: sampler;
 
-// The monitor signal: Rec.709 primaries, BT.1886 (2.4), over black.
+// Light (1.0 is reference white, 203 cd/m²) as PQ: the inverse of `pq`.
+fn to_pq(v: vec3<f32>) -> vec3<f32> {
+    let m1 = 0.1593017578125; let m2 = 78.84375;
+    let c1 = 0.8359375; let c2 = 18.8515625; let c3 = 18.6875;
+    let p = pow(clamp(v * (203.0 / 10000.0), vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(m1));
+    return pow((c1 + c2 * p) / (1.0 + c3 * p), vec3<f32>(m2));
+}
+fn hlg_code(e: f32) -> f32 {
+    let a = 0.17883277; let b = 0.28466892; let c = 0.55991073;
+    if (e <= 1.0 / 12.0) { return sqrt(3.0 * max(e, 0.0)); }
+    return a * log(12.0 * e - b) + c;
+}
+// Light as HLG, as a 1000 cd/m² screen shows it: the inverse of `hlg`. What
+// is brighter is brought down to it whole, keeping its hue.
+fn to_hlg(v: vec3<f32>) -> vec3<f32> {
+    let f = max(v, vec3<f32>(0.0)) * (203.0 / 1000.0);
+    let y = max(dot(f, vec3<f32>(0.2627, 0.6780, 0.0593)), 1e-7);
+    var e = f * pow(y, -1.0 / 6.0);
+    e = e / max(1.0, max(e.r, max(e.g, e.b)));
+    return vec3<f32>(hlg_code(e.r), hlg_code(e.g), hlg_code(e.b));
+}
+
+// The output signal, over black: for the monitor, Rec.709 and BT.1886 (2.4).
 fn display_signal(uv: vec2<f32>) -> vec4<f32> {
     let c = textureSample(work, samp, uv);
     let m = mat3x3<f32>(d.w0.xyz, d.w1.xyz, d.w2.xyz);
+    if (d.w0.w > 1.5) { return vec4<f32>(to_pq(m * c.rgb), 1.0); }
+    if (d.w0.w > 0.5) { return vec4<f32>(to_hlg(m * c.rgb), 1.0); }
     let rgb = clamp(m * c.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
     return vec4<f32>(pow(rgb, vec3<f32>(1.0 / 2.4)), 1.0);
 }
@@ -908,6 +934,8 @@ pub struct Compositor {
     display_deep: wgpu::RenderPipeline,
     /// Render the output at 16 bits ([`DEEP_FORMAT`]) instead of 8.
     deep_output: bool,
+    /// What signal the output is.
+    color: OutputColor,
     /// Small pictures decoded straight to their mip level (tests compare
     /// with the whole decode).
     box_decode: bool,
@@ -1058,6 +1086,7 @@ impl Compositor {
             display,
             display_deep,
             deep_output: false,
+            color: OutputColor::Rec709,
             box_decode: true,
             owed: Vec::new(),
             mip,
@@ -1083,6 +1112,13 @@ impl Compositor {
     /// from the full picture. The monitor stays 8-bit.
     pub fn set_deep_output(&mut self, deep: bool) {
         self.deep_output = deep;
+    }
+
+    /// Make the output this signal. For HDR, highlights above white stay in
+    /// the picture from the decoder on (for the monitor, and an SDR export,
+    /// HDR footage's are rolled off as it is decoded).
+    pub fn set_output_color(&mut self, color: OutputColor) {
+        self.color = color;
     }
 
     /// Off: decode every picture whole and build its mip chain, as before
@@ -1306,11 +1342,18 @@ impl Compositor {
         self.draw(device, queue, &mut enc, &work, (w, h), layers, seq_size, space, &mut next);
         self.pay(&mut enc, &work);
         // Display.
-        let to_display = match space {
-            WorkingSpace::AcesCg => ap1_to_709(),
-            WorkingSpace::LinearRec709 => IDENTITY,
+        let to_display = match (space, self.color.is_hdr()) {
+            (WorkingSpace::AcesCg, false) => ap1_to_709(),
+            (WorkingSpace::LinearRec709, false) => IDENTITY,
+            (space, true) => inverse(primaries_to(space, "bt2020")),
         };
-        let u: Vec<f32> = columns(to_display).iter().flatten().copied().collect();
+        let mut m = columns(to_display);
+        m[0][3] = match self.color {
+            OutputColor::Rec709 => 0.0,
+            OutputColor::Hlg => 1.0,
+            OutputColor::Pq => 2.0,
+        };
+        let u: Vec<f32> = m.iter().flatten().copied().collect();
         self.display_buf.set(queue, &u);
         if self.display_bg.is_none() {
             self.display_bg = Some(self.bind(device, &self.one_layout, &self.display_buf.buf, &[&self.work.as_ref().unwrap().view]));
@@ -1617,7 +1660,7 @@ impl Compositor {
                 for c in pm {
                     u.extend(c);
                 }
-                u.extend([(1u32 << boxk) as f32, 0.0, 0.0, 0.0]);
+                u.extend([(1u32 << boxk) as f32, self.color.is_hdr() as u8 as f32, 0.0, 0.0]);
                 self.slots[i].decode_buf.set(queue, &u);
                 if self.slots[i].decode_bg.is_none() {
                     let s = &self.slots[i];

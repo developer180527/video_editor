@@ -295,6 +295,8 @@ pub struct EditorUi {
     /// Jobs already announced as finished (toasts), by id.
     announced: std::collections::HashSet<ve_engine::JobId>,
     pub(crate) export_preset: usize,
+    /// Its colour: which of `ExportColor::ALL`.
+    pub(crate) export_color: usize,
     pub(crate) show_export: bool,
     /// Thumbnail textures, by (asset, second).
     thumbs: HashMap<(AssetId, i64), (wgpu::Texture, TextureId)>,
@@ -476,6 +478,7 @@ impl EditorUi {
             gpu: None,
             announced: Default::default(),
             export_preset: 0,
+            export_color: 0,
             show_export: false,
             thumbs: HashMap::new(),
             thumb_uploads: Vec::new(),
@@ -809,6 +812,12 @@ impl EditorUi {
         }
     }
 
+    /// Choose what exports are: which of `ExportPreset::ALL`, and of
+    /// `ExportColor::ALL`.
+    pub fn set_export(&mut self, preset: usize, color: usize) {
+        (self.export_preset, self.export_color) = (preset, color);
+    }
+
     /// Export to `path` with the chosen preset (after the host's save dialog).
     pub fn start_export(&mut self, path: &std::path::Path) {
         let preset = ve_engine::ExportPreset::ALL[self.export_preset.min(ve_engine::ExportPreset::ALL.len() - 1)];
@@ -817,7 +826,8 @@ impl EditorUi {
             p.set_extension(preset.extension());
         }
         let captions = ve_engine::ExportCaptions::ALL.get(self.export_captions).copied().unwrap_or_default();
-        self.engine.queue_export_with(preset, MediaRef(format!("file:{}", p.display())), captions);
+        let color = ve_engine::ExportColor::ALL.get(self.export_color).copied().filter(|_| preset.holds_hdr()).unwrap_or_default();
+        self.engine.queue_export_with(preset, color, MediaRef(format!("file:{}", p.display())), captions);
         self.notes.push(format!("Export of {} queued — see the Jobs panel", p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
     }
 
@@ -830,6 +840,7 @@ impl EditorUi {
         let opts = ModalOptions { width: 420.0, ..Default::default() };
         let presets: Vec<&str> = ve_engine::ExportPreset::ALL.iter().map(|p| p.label()).collect();
         let mut preset = self.export_preset;
+        let mut color = self.export_color;
         // Only when there are captions to ask about: what the monitor shows.
         let has_captions = seq.as_ref().is_some_and(|s| s.tracks.iter().any(|t| t.kind == TrackKind::Caption && t.enabled && !t.clips.is_empty()));
         let mut captions = self.export_captions;
@@ -847,7 +858,24 @@ impl EditorUi {
             if let (Some(s), Some(p)) = (&seq, ve_engine::ExportPreset::ALL.get(preset)) {
                 ui.label_muted(&p.summary(s.format.width, s.format.height, s.format.rate.as_f64()));
             }
-            ui.label_muted("Video is encoded in Rec.709; audio as AAC, 48 kHz stereo.");
+            ui.label_muted("Audio as AAC, 48 kHz stereo.");
+            ui.space(6.0);
+            let about = |ui: &mut Ui, text: &str| {
+                let (size, faint) = (ui.theme.metrics.font_size, ui.theme.palette.text_muted);
+                ui.paragraph_with(text, size, faint, Align::Start);
+            };
+            ui.label_muted("Color");
+            if ve_engine::ExportPreset::ALL.get(preset).is_some_and(|p| p.holds_hdr()) {
+                ui.combo("Color", &mut color, &ve_engine::ExportColor::ALL.map(|c| c.label()));
+                let c = ve_engine::ExportColor::ALL[color.min(ve_engine::ExportColor::ALL.len() - 1)];
+                ui.space(4.0);
+                about(ui, c.about());
+                if c != Default::default() {
+                    about(ui, "Ordinary footage and titles keep their normal brightness. The monitor here shows the picture without HDR.");
+                }
+            } else {
+                about(ui, "Standard (Rec.709). For HDR, choose HEVC or ProRes.");
+            }
             if has_captions {
                 ui.space(6.0);
                 ui.label_muted("Captions");
@@ -860,6 +888,7 @@ impl EditorUi {
             })
         });
         self.export_preset = preset;
+        self.export_color = color;
         self.export_captions = captions;
         let (cancel, go) = r.inner;
         if cancel || r.cancelled {

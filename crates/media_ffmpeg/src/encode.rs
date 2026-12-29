@@ -3,8 +3,10 @@
 //! FFmpeg's own (LGPL) encoder, AAC audio, into MP4 or MOV.
 //!
 //! Video arrives as display-encoded RGBA — 16 bits per channel from export,
-//! 8 from elsewhere — and leaves as Rec.709 YCbCr at the codec's depth
-//! (10-bit for ProRes and, where the encoder can, HEVC), tagged as such.
+//! 8 from elsewhere — and leaves as YCbCr at the codec's depth (10-bit for
+//! ProRes and, where the encoder can, HEVC): Rec.709, or Rec.2020 with HLG or
+//! PQ for HDR (never at 8 bits), tagged as what it is. PQ files also say how
+//! bright they get, measured from the frames as they pass.
 
 use std::ffi::{c_int, CStr, CString};
 use std::ptr;
@@ -30,9 +32,14 @@ struct Stream {
 /// 4:2:2 (4:4:4 for ProRes 4444); HEVC is 10-bit (Main 10) where the encoder
 /// can, else 8-bit; H.264 is 8-bit (10-bit H.264 is rarely supported by
 /// hardware or players).
-fn pixel_formats(name: &str, profile: Option<&str>) -> &'static [sys::AVPixelFormat] {
+fn pixel_formats(name: &str, profile: Option<&str>, hdr: bool) -> &'static [sys::AVPixelFormat] {
     use sys::AVPixelFormat::*;
-    if name == "prores_ks" && profile.is_some_and(|p| p.starts_with("4444")) {
+    // HDR in 8 bits would be nothing but bands.
+    if hdr && name.starts_with("hevc") {
+        &[AV_PIX_FMT_P010LE]
+    } else if hdr && name != "prores_ks" {
+        &[]
+    } else if name == "prores_ks" && profile.is_some_and(|p| p.starts_with("4444")) {
         &[AV_PIX_FMT_YUV444P10LE]
     } else if name == "prores_ks" {
         &[AV_PIX_FMT_YUV422P10LE]
@@ -88,6 +95,65 @@ fn video_encoders(codec: &str) -> &'static [Candidate] {
     }
 }
 
+/// Primaries, transfer and matrix, as FFmpeg names them.
+type Tags = (sys::AVColorPrimaries, sys::AVColorTransferCharacteristic, sys::AVColorSpace);
+
+fn tags(color: OutputColor) -> Tags {
+    use sys::{AVColorPrimaries as P, AVColorSpace as S, AVColorTransferCharacteristic as T};
+    match color {
+        OutputColor::Rec709 => (P::AVCOL_PRI_BT709, T::AVCOL_TRC_BT709, S::AVCOL_SPC_BT709),
+        OutputColor::Hlg => (P::AVCOL_PRI_BT2020, T::AVCOL_TRC_ARIB_STD_B67, S::AVCOL_SPC_BT2020_NCL),
+        OutputColor::Pq => (P::AVCOL_PRI_BT2020, T::AVCOL_TRC_SMPTE2084, S::AVCOL_SPC_BT2020_NCL),
+    }
+}
+
+/// How bright PQ frames are, in cd/m²: the brightest pixel of all, and the
+/// brightest frame's average (HDR10's MaxCLL and MaxFALL).
+#[derive(Default)]
+struct Light {
+    table: Vec<f32>,
+    pixel: f32,
+    frame: f32,
+}
+
+impl Light {
+    /// Take a 16-bit RGBA frame into account.
+    fn see(&mut self, px: &[u8], stride: usize, width: usize) {
+        if self.table.is_empty() {
+            let light = |v: f64| {
+                let p = v.powf(1.0 / 78.84375);
+                ((p - 0.8359375).max(0.0) / (18.8515625 - 18.6875 * p)).powf(1.0 / 0.1593017578125) * 10000.0
+            };
+            self.table = (0..=65535).map(|v| light(v as f64 / 65535.0) as f32).collect();
+        }
+        let table = &self.table;
+        let rows = px.len().div_ceil(stride.max(1));
+        let part = |px: &[u8]| {
+            let (mut most, mut sum) = (0u16, 0f64);
+            for row in px.chunks(stride) {
+                let mut line = 0f32;
+                for p in row[..row.len().min(width * 8)].as_chunks::<8>().0 {
+                    let v = u16::from_le_bytes([p[0], p[1]]).max(u16::from_le_bytes([p[2], p[3]])).max(u16::from_le_bytes([p[4], p[5]]));
+                    most = most.max(v);
+                    line += table[v as usize];
+                }
+                sum += line as f64;
+            }
+            (most, sum)
+        };
+        // (A UHD frame is eight million pixels: shared out.)
+        let share = rows.div_ceil(6).max(16) * stride;
+        let parts: Vec<(u16, f64)> = std::thread::scope(|s| {
+            let jobs: Vec<_> = px.chunks(share).map(|c| s.spawn(move || part(c))).collect();
+            jobs.into_iter().map(|j| j.join().unwrap_or_default()).collect()
+        });
+        let most = parts.iter().map(|p| p.0).max().unwrap_or(0);
+        let mean = parts.iter().map(|p| p.1).sum::<f64>() / (width * rows).max(1) as f64;
+        self.pixel = self.pixel.max(table[most as usize]);
+        self.frame = self.frame.max(mean as f32);
+    }
+}
+
 /// How the video encoder was opened, to open it again just so.
 struct Opened {
     settings: EncoderSettings,
@@ -106,6 +172,9 @@ pub struct FfEncoder {
     pkt: *mut sys::AVPacket,
     frames: i64,
     samples: i64,
+    color: OutputColor,
+    /// Kept for PQ, whose files say it.
+    light: Light,
     /// Interleaved stereo waiting for a full AAC frame.
     pending: Vec<f32>,
     finished: bool,
@@ -143,6 +212,8 @@ impl FfEncoder {
                 pkt: sys::av_packet_alloc(),
                 frames: 0,
                 samples: 0,
+                color: s.color,
+                light: Light::default(),
                 pending: Vec::new(),
                 finished: false,
             };
@@ -159,7 +230,7 @@ impl FfEncoder {
     unsafe fn add_video(&mut self, s: &EncoderSettings) -> Result<Stream, MediaError> {
         let mut tried = Vec::new();
         for &(name, device, opts) in video_encoders(&s.video_codec) {
-            for &pix in pixel_formats(name, s.profile.as_deref()) {
+            for &pix in pixel_formats(name, s.profile.as_deref(), s.color.is_hdr()) {
                 match unsafe { self.try_video(s, name, device, opts, pix) } {
                     Ok(st) => {
                         self.opened = Some(Opened { settings: s.clone(), name, device, opts });
@@ -189,6 +260,12 @@ impl FfEncoder {
                 sys::av_buffer_unref(&mut hw_frames);
                 sys::avcodec_free_context(&mut ctx);
                 return Err(format!("video parameters: {}", err(r)));
+            }
+            // HEVC goes by two names in these files, and Apple's players open
+            // only the one that keeps the stream's parameters in the header —
+            // as ours are.
+            if s.video_codec == "hevc" {
+                (*(*st).codecpar).codec_tag = u32::from_le_bytes(*b"hvc1");
             }
             (*st).time_base = (*ctx).time_base;
             (*st).avg_frame_rate = (*ctx).framerate;
@@ -220,9 +297,7 @@ impl FfEncoder {
             // Every core the codec can use (ProRes and other software
             // encoders slice a frame up; hardware ones ignore it).
             (*ctx).thread_count = 0;
-            (*ctx).color_primaries = sys::AVColorPrimaries::AVCOL_PRI_BT709;
-            (*ctx).color_trc = sys::AVColorTransferCharacteristic::AVCOL_TRC_BT709;
-            (*ctx).colorspace = sys::AVColorSpace::AVCOL_SPC_BT709;
+            ((*ctx).color_primaries, (*ctx).color_trc, (*ctx).colorspace) = tags(s.color);
             (*ctx).color_range = sys::AVColorRange::AVCOL_RANGE_MPEG;
             let pixels = (s.width * s.height) as u64;
             (*ctx).bit_rate = s.video_bitrate.unwrap_or(if s.video_codec == "hevc" {
@@ -298,6 +373,39 @@ impl FfEncoder {
             self.video.hw_frames = hw_frames;
         }
         Ok(())
+    }
+
+    /// HDR10's metadata, into the file's index (which is written last): how
+    /// bright the picture gets, and the display it is meant for — P3, as
+    /// masters are, of the class that shows all of it.
+    unsafe fn say_light(&mut self) {
+        let q = |v: f64, den: c_int| sys::AVRational { num: (v * den as f64).round() as c_int, den };
+        unsafe {
+            let par = (*self.video.st).codecpar;
+            let add = |kind, data: *mut u8, size: usize| {
+                if !data.is_null() && sys::av_packet_side_data_add(&mut (*par).coded_side_data, &mut (*par).nb_coded_side_data, kind, data as *mut _, size, 0).is_null() {
+                    sys::av_free(data as *mut _);
+                }
+            };
+            let mut size = 0;
+            let light = sys::av_content_light_metadata_alloc(&mut size);
+            if !light.is_null() {
+                (*light).MaxCLL = self.light.pixel.round().clamp(1.0, 10000.0) as _;
+                (*light).MaxFALL = self.light.frame.round().clamp(1.0, 10000.0) as _;
+            }
+            add(sys::AVPacketSideDataType::AV_PKT_DATA_CONTENT_LIGHT_LEVEL, light as *mut u8, size);
+            let mut size = 0;
+            let display = sys::av_mastering_display_metadata_alloc_size(&mut size);
+            if !display.is_null() {
+                (*display).display_primaries = [[0.680, 0.320], [0.265, 0.690], [0.150, 0.060]].map(|p: [f64; 2]| p.map(|v| q(v, 50000)));
+                (*display).white_point = [0.3127, 0.3290].map(|v| q(v, 50000));
+                let most = [1000.0, 4000.0].into_iter().find(|m| self.light.pixel as f64 <= m * 1.01).unwrap_or(10000.0);
+                (*display).max_luminance = q(most, 10000);
+                (*display).min_luminance = q(0.0001, 10000);
+                ((*display).has_primaries, (*display).has_luminance) = (1, 1);
+            }
+            add(sys::AVPacketSideDataType::AV_PKT_DATA_MASTERING_DISPLAY_METADATA, display as *mut u8, size);
+        }
     }
 
     unsafe fn add_audio(&mut self, s: &EncoderSettings) -> Result<Stream, MediaError> {
@@ -390,6 +498,9 @@ impl Encoder for FfEncoder {
         if self.video.ctx.is_null() {
             unsafe { self.resume()? };
         }
+        if self.color == OutputColor::Pq && frame.format == PixelFormat::Rgba16 {
+            self.light.see(&planes[0], strides[0], frame.width as usize);
+        }
         unsafe {
             let ctx = self.video.ctx;
             let mut src = sys::av_frame_alloc();
@@ -400,13 +511,14 @@ impl Encoder for FfEncoder {
             (*src).linesize[0] = strides[0] as c_int;
             (*src).colorspace = sys::AVColorSpace::AVCOL_SPC_RGB;
             (*src).color_range = sys::AVColorRange::AVCOL_RANGE_JPEG;
+            // The same light on both sides: only the matrix is applied.
+            let (primaries, transfer, matrix) = tags(self.color);
+            ((*src).color_primaries, (*src).color_trc) = (primaries, transfer);
             let mut dst = sys::av_frame_alloc();
             (*dst).width = (*ctx).width;
             (*dst).height = (*ctx).height;
             (*dst).format = self.video.sw_pix as c_int;
-            (*dst).colorspace = sys::AVColorSpace::AVCOL_SPC_BT709;
-            (*dst).color_primaries = sys::AVColorPrimaries::AVCOL_PRI_BT709;
-            (*dst).color_trc = sys::AVColorTransferCharacteristic::AVCOL_TRC_BT709;
+            ((*dst).color_primaries, (*dst).color_trc, (*dst).colorspace) = (primaries, transfer, matrix);
             (*dst).color_range = sys::AVColorRange::AVCOL_RANGE_MPEG;
             let r = sys::sws_scale_frame(self.sws, dst, src);
             sys::av_frame_free(&mut src);
@@ -479,6 +591,9 @@ impl Encoder for FfEncoder {
             }
             if !self.video.ctx.is_null() {
                 self.send(false, ptr::null())?;
+            }
+            if self.color == OutputColor::Pq {
+                self.say_light();
             }
             check(sys::av_write_trailer(self.oc), "write trailer")?;
             self.finished = true;

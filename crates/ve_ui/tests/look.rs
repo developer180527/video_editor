@@ -1807,3 +1807,27 @@ fn timeline_export_dialog_and_report() {
     assert!(std::fs::read_to_string(&to).unwrap().contains("Tikal.mp4"));
     render(&mut app, 2000, 1129, "timeline-report.png", |_| {});
 }
+
+/// HDR is offered where the format can hold it.
+#[test]
+fn export_dialog_offers_hdr() {
+    let mut app = editor();
+    app.perform(&ve_ui::Action::Export);
+    let mut ui = Ui::with_rasterizer(ve_ui::theme(), ve_ui::ui_font(FONT));
+    for _ in 0..3 {
+        frame(&mut ui, &mut app);
+    }
+    shot(&mut ui, &mut app, "export-sdr.png");
+    app.set_export(2, 1);
+    for _ in 0..3 {
+        frame(&mut ui, &mut app);
+    }
+    shot(&mut ui, &mut app, "export-hdr.png");
+    app.start_export(std::path::Path::new("/tmp/hiking"));
+    let job = app.engine.jobs().list().pop().unwrap();
+    assert!(job.title == "hiking.mp4" && job.detail.ends_with("HEVC (MP4) · HDR (HLG)"), "{job:?}");
+    // The choice stays, but a format that cannot hold it goes without.
+    app.set_export(0, 1);
+    app.start_export(std::path::Path::new("/tmp/hiking"));
+    assert!(app.engine.jobs().list().pop().unwrap().detail.ends_with("H.264 (MP4)"));
+}

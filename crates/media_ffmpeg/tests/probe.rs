@@ -125,6 +125,7 @@ fn encode_profile(codec: &str, profile: Option<&str>, container: &str, deep: boo
     let name = format!("encode_test_{codec}{}{}.{container}", profile.map(|p| format!("_{p}")).unwrap_or_default(), if deep { "_deep" } else { "" });
     let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
     let settings = EncoderSettings {
+        color: Default::default(),
         video_codec: codec.into(),
         audio_codec: "aac".into(),
         container: container.into(),
@@ -414,6 +415,7 @@ fn mpeg4_encodes_where_nothing_else_does() {
     let _ = std::fs::remove_file(&out);
     let target = Resolved { path: Some(out.clone()), guard: Box::new(()) };
     let s = EncoderSettings {
+        color: Default::default(),
         video_codec: "mpeg4".into(),
         audio_codec: String::new(),
         container: "mp4".into(),
@@ -446,4 +448,84 @@ fn mpeg4_encodes_where_nothing_else_does() {
     let v = info.video.unwrap();
     assert_eq!((v.width, v.height, v.codec.as_str()), (160, 90, "mpeg4"));
     assert!((info.duration.as_seconds_f64() - 1.0).abs() < 0.1, "{:?}", info.duration);
+}
+
+/// HDR files: ten bits, tagged with their primaries, transfer and matrix, the
+/// numbers put in coming out; PQ's say how bright they get. 8-bit codecs
+/// refuse. HEVC goes by the name Apple's players know.
+#[test]
+fn hdr_files_are_what_they_say() {
+    use ve_ports::*;
+    let ff = Ffmpeg::new();
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let mut settings = EncoderSettings {
+        color: OutputColor::Pq,
+        video_codec: "h264".into(),
+        audio_codec: String::new(),
+        container: "mp4".into(),
+        width: 320,
+        height: 180,
+        rate: Rate::FPS_25,
+        sample_rate: 48_000,
+        channels: 2,
+        video_bitrate: Some(20_000_000),
+        profile: None,
+        prefer_hardware: true,
+    };
+    let at = |name: &str| Resolved { path: Some(dir.join(name)), guard: Box::new(()) };
+    assert!(matches!(ff.open_encoder(&at("hdr_h264.mp4"), &settings), Err(MediaError::Unsupported(_))), "never 8-bit HDR");
+    // A grey of 203 cd/m² (PQ 0.5807), and a tenth of the picture at 1000
+    // (0.7518): on average 283.
+    let (grey, bright) = ((0.5807f64 * 65535.0) as u16, (0.7518f64 * 65535.0) as u16);
+    let px: Vec<u8> = (0..320 * 180).flat_map(|i| { let v = if i % 320 < 32 { bright } else { grey }; [v, v, v, 65535] }).flat_map(u16::to_le_bytes).collect();
+    for (codec, container) in [("prores", "mov"), ("hevc", "mp4")] {
+        for color in [OutputColor::Pq, OutputColor::Hlg, OutputColor::Rec709] {
+            (settings.color, settings.video_codec, settings.container) = (color, codec.into(), container.into());
+            let file = at(&format!("hdr_{codec}_{color:?}.{container}"));
+            let mut enc = match ff.open_encoder(&file, &settings) {
+                Err(MediaError::Unsupported(m)) => { eprintln!("skipped: {m}"); continue }
+                e => e.unwrap(),
+            };
+            let push = |enc: &mut Box<dyn Encoder>, i: i64| enc.push_video(VideoFrame {
+                pts: Rate::FPS_25.frame_to_time(i), duration: Rate::FPS_25.frame_duration(), width: 320, height: 180, format: PixelFormat::Rgba16, color: ColorTags::default(),
+                data: FrameData::Cpu { planes: vec![px.clone()], strides: vec![320 * 8] },
+            });
+            if let Err(MediaError::Unsupported(m)) = push(&mut enc, 0) {
+                eprintln!("skipped: {m}");
+                continue;
+            }
+            (1..10).for_each(|i| push(&mut enc, i).unwrap());
+            enc.finish().unwrap();
+            let bytes = std::fs::read(file.path.as_ref().unwrap()).unwrap();
+            let boxed = |name: &[u8; 4]| bytes.windows(4).position(|w| w == name).map(|i| i + 4);
+            if codec == "hevc" {
+                assert!(boxed(b"hvc1").is_some() && boxed(b"hev1").is_none(), "{color:?}");
+            }
+            let f = ff.open_video(&file).unwrap().next_frame().unwrap().unwrap();
+            let want = match color {
+                OutputColor::Pq => ("bt2020", "smpte2084", "bt2020nc"),
+                OutputColor::Hlg => ("bt2020", "arib-std-b67", "bt2020nc"),
+                OutputColor::Rec709 => ("bt709", "bt709", "bt709"),
+            };
+            assert_eq!((f.color.primaries.as_str(), f.color.transfer.as_str(), f.color.matrix.as_str()), want, "{codec}");
+            assert_eq!(f.format, PixelFormat::P010, "{codec} {color:?}");
+            let cpu = f.data.cpu().unwrap();
+            let luma = |x: usize| { let i = 90 * cpu.strides[0] + x * 2; (u16::from_le_bytes([cpu.planes[0][i], cpu.planes[0][i + 1]]) >> 6) as f64 };
+            for (x, v) in [(200, 0.5807), (12, 0.7518)] {
+                assert!((luma(x) - (64.0 + 876.0 * v)).abs() < 5.0, "{codec} {color:?} at {x}: {} for {}", luma(x), 64.0 + 876.0 * v);
+            }
+            let n = |i: usize| u16::from_be_bytes([bytes[i], bytes[i + 1]]) as i32;
+            match (color, boxed(b"clli")) {
+                (OutputColor::Pq, Some(i)) => {
+                    assert!((n(i) - 1000).abs() <= 12 && (n(i + 2) - 283).abs() <= 6, "{codec}: MaxCLL {}, MaxFALL {}", n(i), n(i + 2));
+                    let m = boxed(b"mdcv").expect("the display it is for");
+                    // Green first; then the white, and 1000 cd/m² at most.
+                    assert_eq!((n(m), n(m + 2), n(m + 12)), (13250, 34500, 15635));
+                    assert_eq!(u32::from_be_bytes(bytes[m + 16..m + 20].try_into().unwrap()), 10_000_000);
+                }
+                (OutputColor::Pq, None) => panic!("{codec}: a PQ file must say how bright it is"),
+                (_, found) => assert_eq!(found, None, "{codec} {color:?}"),
+            }
+        }
+    }
 }
