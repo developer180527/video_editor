@@ -197,6 +197,21 @@ fn readout(ui: &mut Ui, app: &mut EditorUi) {
             ui.combo("fit", &mut app.view.fit, &["Fit", "100%", "50%", "25%"]);
         });
         ui.flex();
+        // Only where the screen can.
+        if app.screen_can_hdr() {
+            let mut on = app.settings().hdr_preview;
+            let r = ui.checkbox_keyed("hdr", "HDR", &mut on);
+            let now = app.headroom.0;
+            let tip = match (on, now > 1.05) {
+                (false, _) => "Show highlights brighter than white, on this screen".to_string(),
+                (true, true) => format!("This screen shows up to {now:.1} times white now; brighter highlights are rolled off. A lower screen brightness leaves more room"),
+                (true, false) => "The screen has no room above white now: lower its brightness".into(),
+            };
+            ui.tooltip(&r, &tip);
+            if r.clicked {
+                app.toggle_hdr_preview();
+            }
+        }
         ui.container(Layout::row().width(Size::Fixed(96.0)).height(Size::Fixed(20.0)), Frame::none(), |ui| {
             ui.combo("quality", &mut app.view.quality, &["Full", "1/2", "1/4"]);
         });

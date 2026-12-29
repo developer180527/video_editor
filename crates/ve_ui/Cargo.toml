@@ -23,3 +23,5 @@ platform_headless.workspace = true
 ve_builtins.workspace = true
 libgui_soft = { path = "../../third_party/libgui/crates/libgui_soft" }
 png = "0.18"
+pollster.workspace = true
+half.workspace = true

@@ -123,6 +123,15 @@ impl ShellApp for App {
         }
     }
 
+    fn wants_hdr(&mut self, now: f32, at_most: f32) -> bool {
+        self.ui.set_headroom(now, at_most);
+        self.ui.wants_hdr()
+    }
+
+    fn renderer_replaced(&mut self, gpu: &Gpu, renderer: &mut libgui_wgpu::Renderer, surface: SurfaceId) {
+        self.ui.renderer_replaced(&gpu.device, surface, renderer);
+    }
+
     fn textures_changed(&mut self, surface: SurfaceId) -> Option<Vec<libgui::TextureId>> {
         self.ui.textures_changed(surface)
     }

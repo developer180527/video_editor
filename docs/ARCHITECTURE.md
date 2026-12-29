@@ -295,7 +295,17 @@ HDR one, and the display pass, which writes Rec.709, HLG or PQ (BT.2100). So an
 HDR export needs no setting on the sequence, SDR output is unchanged, and
 PQ-to-PQ and HLG-to-HLG come out as they went in. PQ files carry the peak and
 average brightness measured from their frames, written with the index at the
-end. The monitor shows SDR.
+end.
+
+### D28. HDR preview: a float window, only while it is wanted
+With HDR Preview on, on a screen that can, the shell gives its windows 16-bit
+float surfaces in extended sRGB: the interface draws the numbers it always
+did, and the monitor's texture holds values above 1.0. The screen's headroom
+(how many times white it can show) moves with its brightness and is asked for
+before every frame; the compositor's display pass rolls highlights off to it,
+keeping what is no brighter than white exactly as on the ordinary monitor.
+Off, nothing of this exists: 8-bit surfaces, half the memory. Switching makes
+a new UI renderer, given the same textures under the same ids.
 
 ## Phases
 

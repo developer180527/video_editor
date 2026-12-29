@@ -779,3 +779,66 @@ fn hdr_goes_through_untouched() {
     let sdr = shot(frame("smpte2084"), OutputColor::Rec709, WorkingSpace::AcesCg);
     assert!((0.95..1.0).contains(&sdr[1][0]) && sdr[2][0] > 0.999, "highlights roll off to white: {sdr:.3?}");
 }
+
+/// An HDR screen's picture: up to white the very numbers of the usual
+/// monitor; highlights above, in order, no brighter than the screen can;
+/// with no room above white, the usual picture whole.
+#[test]
+fn hdr_screens_show_highlights() {
+    let Some((device, queue)) = gpu() else { return eprintln!("skipped: no GPU") };
+    // Greys of 0.1, 0.5, 1, 2, 4 and 40 times white, as PQ.
+    let light = [0.1f64, 0.5, 1.0, 2.0, 4.0, 40.0];
+    let pq = |l: f64| { let p = (l * 203.0 / 10000.0).powf(0.1593017578125); ((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p)).powf(78.84375) };
+    let (w, h) = (48u32, 8u32);
+    let luma: Vec<u8> = (0..w * h).flat_map(|i| (((64.0 + 876.0 * pq(light[(i % w / 8) as usize])).round() as u16) << 6).to_le_bytes()).collect();
+    let chroma: Vec<u8> = (0..w * h / 2).flat_map(|_| (512u16 << 6).to_le_bytes()).collect();
+    let color = ColorTags { primaries: "bt2020".into(), transfer: "smpte2084".into(), matrix: "bt2020nc".into(), full_range: false };
+    let hdr = Arc::new(VideoFrame { pts: Time::ZERO, duration: Time::from_seconds(1), width: w, height: h, format: PixelFormat::P010, color, data: FrameData::Cpu { planes: vec![luma, chroma], strides: vec![w as usize * 2; 2] } });
+    let shot = |f: Arc<VideoFrame>, screen: Option<f32>| {
+        let mut l = layer(f, 100.0, 1.0);
+        l.motion.position = [w as f32 / 2.0, h as f32 / 2.0];
+        let mut c = Compositor::new(&device);
+        c.set_screen(screen);
+        c.render(&device, &queue, &plan(w, h), &[l], (w, h), WorkingSpace::AcesCg);
+        assert!(c.errors.is_empty(), "{:?}", c.errors);
+        let tex = c.output().unwrap();
+        assert_eq!(tex.format(), if screen.is_some() { ve_render::WORKING_FORMAT } else { ve_render::DISPLAY_FORMAT });
+        // Read back by hand: 256 bytes a row holds either format here.
+        let bpp = if screen.is_some() { 8 } else { 4 };
+        let row = (w * bpp).div_ceil(256) * 256;
+        let buf = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (row * h) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+        let mut enc = device.create_command_encoder(&Default::default());
+        enc.copy_texture_to_buffer(tex.as_image_copy(), wgpu::TexelCopyBufferInfo { buffer: &buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None } }, tex.size());
+        queue.submit([enc.finish()]);
+        buf.map_async(wgpu::MapMode::Read, .., |r| r.unwrap());
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let px = buf.get_mapped_range(..).unwrap().to_vec();
+        (0..6).map(|i| {
+            let at = (4 * row + (i * 8 + 4) * bpp) as usize;
+            if bpp == 4 { px[at + 1] as f32 / 255.0 } else { half::f16::from_le_bytes([px[at + 2], px[at + 3]]).to_f32() }
+        }).collect::<Vec<f32>>()
+    };
+    // What sRGB, carried on, makes of the signal.
+    let shown = |v: f32| if v <= 1.0 { v.powf(2.4) } else { ((v + 0.055) / 1.055).powf(2.4) };
+    let near = |a: f32, b: f32, by: f32| (a - b).abs() <= by;
+    let lit: Vec<f32> = shot(hdr.clone(), Some(8.0)).into_iter().map(shown).collect();
+    // To 6 times white (three quarters of 8) as it is; then rolled off.
+    for (got, want) in lit.iter().zip(light).take(5) {
+        assert!(near(*got, want as f32, want as f32 * 0.03 + 0.002), "{lit:?}");
+    }
+    assert!(lit[5] > 7.0 && lit[5] <= 8.01, "{lit:?}");
+    // A screen with less room, 2 times: all in order, none past it.
+    let dim: Vec<f32> = shot(hdr.clone(), Some(2.0)).into_iter().map(shown).collect();
+    assert!(dim.windows(2).all(|p| p[0] < p[1]) && near(dim[2], 1.0, 0.02) && dim[5] <= 2.01, "{dim:?}");
+    // Ordinary footage: the same on any screen.
+    for y in [16, 60, 126, 200, 235] {
+        let usual = shot(gray(w, h, y), None);
+        for screen in [1.0, 2.0, 8.0] {
+            let got = shot(gray(w, h, y), Some(screen));
+            assert!(near(got[2], usual[2], 0.003), "luma {y} at {screen}: {} for {}", got[2], usual[2]);
+        }
+    }
+    // And no room: HDR as the usual monitor has it.
+    let (usual, none) = (shot(hdr.clone(), None), shot(hdr, Some(1.0)));
+    assert!(usual.iter().zip(&none).all(|(a, b)| near(*a, *b, 0.003)), "{usual:?} {none:?}");
+}

@@ -45,6 +45,27 @@ pub fn window_created(window: &Window) {
     }
 }
 
+/// How many times as bright as white the window's screen can show things:
+/// now, and at most.
+pub fn headroom(window: &Window) -> (f32, f32) {
+    let Ok(handle) = window.window_handle() else { return (1.0, 1.0) };
+    let RawWindowHandle::UiKit(h) = handle.as_raw() else { return (1.0, 1.0) };
+    unsafe {
+        let ui_window: *mut AnyObject = msg_send![h.ui_view.as_ptr() as *mut AnyObject, window];
+        if ui_window.is_null() {
+            return (1.0, 1.0);
+        }
+        let screen: *mut AnyObject = msg_send![ui_window, screen];
+        // (From iPadOS 16.)
+        let knows: bool = !screen.is_null() && msg_send![screen, respondsToSelector: sel!(potentialEDRHeadroom)];
+        if !knows {
+            return (1.0, 1.0);
+        }
+        let (now, most): (f64, f64) = (msg_send![screen, currentEDRHeadroom], msg_send![screen, potentialEDRHeadroom]);
+        (now.max(1.0) as f32, most.max(1.0) as f32)
+    }
+}
+
 extern "C" fn will_connect(_this: *mut AnyObject, _sel: Sel, scene: *mut AnyObject, _session: *mut AnyObject, _options: *mut AnyObject) {
     SCENE.store(scene, Ordering::Release);
     attach();

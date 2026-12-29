@@ -247,6 +247,17 @@ pub trait ShellApp {
     /// register the textures the UI will show (each window has its own
     /// renderer).
     fn prepare(&mut self, _gpu: &Gpu, _renderer: &mut libgui_wgpu::Renderer, _surface: SurfaceId) {}
+    /// The main window's screen can show things `now` times as bright as
+    /// white, and `at_most` when it is dimmer (both 1: no HDR). Whether the
+    /// windows are to take pictures with highlights above white: the
+    /// surfaces, and the renderers, are then 16-bit float, sRGB-encoded with
+    /// white at 1.0 and going on above it. Asked before every frame.
+    fn wants_hdr(&mut self, _now: f32, _at_most: f32) -> bool {
+        false
+    }
+    /// `surface`'s window has a new renderer, holding no textures: register
+    /// what the old one had, under the same ids.
+    fn renderer_replaced(&mut self, _gpu: &Gpu, _renderer: &mut libgui_wgpu::Renderer, _surface: SurfaceId) {}
     /// Build one window's UI. `surface` is `SurfaceId::MAIN` for the main window.
     fn ui(&mut self, ui: &mut Ui, surface: SurfaceId, shell: &mut ShellCtx);
     /// The registered textures whose pictures changed since `surface` last
@@ -330,6 +341,25 @@ pub enum UserEvent {
     Picked(FileDialog, Vec<PathBuf>),
 }
 
+/// The surface HDR pictures need: 16-bit float, sRGB as ever up to white, and
+/// going on above it.
+const HDR: (wgpu::TextureFormat, wgpu::SurfaceColorSpace) = (wgpu::TextureFormat::Rgba16Float, wgpu::SurfaceColorSpace::ExtendedSrgb);
+
+/// How many times as bright as white the screen `window` is on can show
+/// things: now, and at most (at a lower brightness). 1 and 1 without HDR, or
+/// where the OS does not say.
+#[cfg(not(target_os = "ios"))]
+fn headroom(_window: &Window, surface: &wgpu::Surface, adapter: &wgpu::Adapter) -> (f32, f32) {
+    let h = surface.display_hdr_info(adapter).headroom;
+    let of = |v: Option<f32>| v.filter(|v| *v > 1.0).unwrap_or(1.0);
+    h.map_or((1.0, 1.0), |h| (of(h.current), of(h.potential)))
+}
+
+#[cfg(target_os = "ios")]
+fn headroom(window: &Window, _surface: &wgpu::Surface, _adapter: &wgpu::Adapter) -> (f32, f32) {
+    ios_scene::headroom(window)
+}
+
 struct Gfx {
     instance: wgpu::Instance,
     adapter: wgpu::Adapter,
@@ -338,6 +368,11 @@ struct Gfx {
 
 struct Win {
     window: Arc<Window>,
+    /// The surface's usual format, for when HDR is off; and whether it can
+    /// be made for HDR, and is.
+    plain: (wgpu::TextureFormat, wgpu::SurfaceColorSpace),
+    can_hdr: bool,
+    hdr: bool,
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     renderer: libgui_wgpu::Renderer,
@@ -401,6 +436,12 @@ struct Shell<A: ShellApp> {
     proxy: EventLoopProxy<UserEvent>,
     /// Inner minus outer position: what `set_outer_position` has to undo.
     decoration: Vec2,
+    /// How many times white the main window's screen shows, and since when
+    /// it has; and whether the app wants windows for that.
+    headroom: (f32, Instant),
+    hdr: bool,
+    /// The headroom last printed (`VE_HDR_DEBUG`).
+    said: f32,
     left_down: bool,
     /// The system menu bar's menus as last set.
     menu: Vec<NativeMenu>,
@@ -547,6 +588,8 @@ impl<A: ShellApp> Shell<A> {
             config.usage |= wgpu::TextureUsages::COPY_DST;
         }
         let format = config.format;
+        let plain = (config.format, config.color_space);
+        let can_hdr = caps.format_capabilities.iter().any(|f| f.format == HDR.0 && f.color_spaces.contains(wgpu::SurfaceColorSpaces::EXTENDED_SRGB));
         surface.configure(&g.gpu.device, &config);
         let mut renderer = libgui_wgpu::Renderer::new(&g.gpu.device, &g.gpu.queue, config.format);
         if main {
@@ -578,6 +621,9 @@ impl<A: ShellApp> Shell<A> {
             id,
             Box::new(Win {
                 window,
+                plain,
+                can_hdr,
+                hdr: false,
                 surface,
                 config,
                 renderer,
@@ -671,6 +717,33 @@ impl<A: ShellApp> Shell<A> {
             self.wins.insert(wid, w);
             return;
         };
+        // A window for HDR while the app wants one, and a plain one otherwise:
+        // it takes twice the memory, and more power.
+        if w.dock_id == SurfaceId::MAIN {
+            let (now, most) = if w.can_hdr { headroom(&w.window, &w.surface, &g.adapter) } else { (1.0, 1.0) };
+            if (now - self.headroom.0).abs() > 0.02 {
+                self.headroom = (now, Instant::now());
+                w.rebuild = true;
+            }
+            let want = self.app.wants_hdr(now, most);
+            if (want != self.hdr || (now - self.said).abs() > 0.02) && std::env::var_os("VE_HDR_DEBUG").is_some() {
+                self.said = now;
+                eprintln!("[hdr] {}: {now:.2} of {most:.2} times white", if want { "on" } else { "off" });
+            }
+            self.hdr = want;
+        }
+        if (self.hdr && w.can_hdr) != w.hdr {
+            w.hdr = !w.hdr;
+            (w.config.format, w.config.color_space) = if w.hdr { HDR } else { w.plain };
+            w.surface.configure(&g.gpu.device, &w.config);
+            w.renderer = libgui_wgpu::Renderer::new(&g.gpu.device, &g.gpu.queue, w.config.format);
+            self.app.renderer_replaced(&g.gpu, &mut w.renderer, w.dock_id);
+            w.canvas = w.canvas.is_some().then(|| canvas::Canvas::new(w.config.format));
+            w.presented = false;
+            w.pending = damage::Damage::All;
+            w.rebuild = true;
+            self.headroom.1 = Instant::now();
+        }
         let px = surface_size(&w.window);
         if px.width.max(1) != w.config.width || px.height.max(1) != w.config.height {
             w.config.width = px.width.max(1);
@@ -733,6 +806,12 @@ impl<A: ShellApp> Shell<A> {
             w.batches.clear();
             w.batches.extend_from_slice(&out.draw.batches);
             w.wake = platform.repaint_after.map(|s| now + std::time::Duration::from_secs_f32(s.max(0.0)));
+            // An HDR screen makes room above white bit by bit once something
+            // asks for it: follow it there.
+            if w.hdr && w.dock_id == SurfaceId::MAIN && self.headroom.1.elapsed().as_secs_f32() < 3.0 {
+                let soon = now + std::time::Duration::from_millis(100);
+                w.wake = Some(w.wake.map_or(soon, |t| t.min(soon)));
+            }
             w.commands.extend(self.app.commands(w.dock_id));
             let changed = self.app.textures_changed(w.dock_id);
             let c = w.clear;
@@ -1222,6 +1301,9 @@ pub fn run<A: ShellApp + 'static>(cfg: ShellConfig, make_app: impl FnOnce(Waker)
         clipboard: Clipboard::new(),
         proxy,
         decoration: Vec2::ZERO,
+        headroom: (1.0, Instant::now()),
+        hdr: false,
+        said: 0.0,
         left_down: false,
         menu: Vec::new(),
         focused: None,

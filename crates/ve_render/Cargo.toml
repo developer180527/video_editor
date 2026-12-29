@@ -18,3 +18,4 @@ pollster.workspace = true
 [dev-dependencies]
 ve_builtins.workspace = true
 ve_plugin_host.workspace = true
+half.workspace = true

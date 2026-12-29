@@ -295,6 +295,8 @@ pub struct EditorUi {
     /// Jobs already announced as finished (toasts), by id.
     announced: std::collections::HashSet<ve_engine::JobId>,
     pub(crate) export_preset: usize,
+    /// How many times white the screen can show, now and at most.
+    headroom: (f32, f32),
     /// Its colour: which of `ExportColor::ALL`.
     pub(crate) export_color: usize,
     pub(crate) show_export: bool,
@@ -478,6 +480,7 @@ impl EditorUi {
             gpu: None,
             announced: Default::default(),
             export_preset: 0,
+            headroom: (1.0, 1.0),
             export_color: 0,
             show_export: false,
             thumbs: HashMap::new(),
@@ -570,6 +573,60 @@ impl EditorUi {
         self.importer = importer;
     }
 
+    /// How many times as bright as white the screen can show things: `now`,
+    /// which changes with its brightness and what is on it, and `at_most`.
+    /// 1 and 1 for a screen without HDR.
+    pub fn set_headroom(&mut self, now: f32, at_most: f32) {
+        // In steps: every one draws the monitors again.
+        let step = |v: f32| if v.is_finite() { (v * 20.0).round() / 20.0 } else { 1.0 };
+        self.headroom = (step(now).max(1.0), step(at_most).max(1.0));
+    }
+
+    pub(crate) fn screen_can_hdr(&self) -> bool {
+        self.headroom.1 > 1.05
+    }
+
+    /// Whether the windows are to be such that highlights above white show.
+    pub fn wants_hdr(&self) -> bool {
+        self.settings.hdr_preview && self.screen_can_hdr()
+    }
+
+    pub(crate) fn toggle_hdr_preview(&mut self) {
+        self.settings.hdr_preview = !self.settings.hdr_preview;
+        self.requests.push(HostRequest::SaveSettings);
+    }
+
+    /// `surface`'s window has a new renderer (for another kind of picture):
+    /// give it what the old one had, under the same ids.
+    pub fn renderer_replaced(&mut self, device: &wgpu::Device, surface: SurfaceId, renderer: &mut libgui_wgpu::Renderer) {
+        self.shared.remove(&surface);
+        if surface != SurfaceId::MAIN {
+            return; // `share_textures` does it
+        }
+        let whole = |t: &wgpu::Texture| t.create_view(&Default::default());
+        let live = [(self.monitor, &self.monitor_view), (self.scope_tex, &self.scope_view), (self.source_tex, &self.source_view)];
+        let mut held: Vec<(TextureId, wgpu::TextureView)> = live.into_iter().filter_map(|(id, v)| Some((id?, v.clone()?))).collect();
+        held.extend(self.thumbs.values().chain(self.template_tex.iter().flatten()).map(|(t, id)| (*id, whole(t))));
+        // Its ids count from the start: past the ones in use, that new
+        // pictures do not get those.
+        let used = held.iter().filter_map(|(id, _)| if let TextureId::User(n) = id { Some(n + 1) } else { None }).max().unwrap_or(0);
+        if used > 0 {
+            let blank = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("blank"),
+                size: Default::default(),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let blank = whole(&blank);
+            (0..used).for_each(|_| { renderer.register_texture(&blank); });
+        }
+        held.iter().for_each(|(id, view)| renderer.update_texture(*id, view));
+    }
+
     /// Render the program monitor and hand its texture (and new thumbnails)
     /// to the main window's UI renderer. Returns the monitors' commands, to
     /// submit before (or with) the frame that shows them.
@@ -637,10 +694,11 @@ impl EditorUi {
             self.thumbs.insert(key, (tex, id));
         }
         // The Source monitor's picture, while a Source panel shows it.
+        let screen = self.wants_hdr().then_some(self.headroom.0);
         self.source_catching_up = false;
         if std::mem::take(&mut self.source_wanted) {
             if let Some(frame) = self.engine.frame_of(Viewer::Source, quality).filter(|f| {
-                let key = PictureKey::of(&self.st.snapshot, f);
+                let key = PictureKey::of(&self.st.snapshot, f, screen);
                 let new = self.source_key.as_ref() != Some(&key) || self.source_view.is_none();
                 self.source_key = Some(key);
                 self.source_catching_up = !f.complete;
@@ -652,7 +710,8 @@ impl EditorUi {
                     c.set_importer(importer.clone());
                     c
                 });
-                commands.push(comp.encode(device, queue, &frame.plan, &frame.layers, frame.seq_size, frame.space));
+                comp.set_screen(screen);
+        commands.push(comp.encode(device, queue, &frame.plan, &frame.layers, frame.seq_size, frame.space));
                 self.source_catching_up = !frame.complete;
                 self.errors.append(&mut comp.errors);
                 if let Some(tex) = comp.output() {
@@ -674,7 +733,7 @@ impl EditorUi {
         self.no_picture = frame.missing.first().cloned();
         // Nothing new to show (the UI redrew for something else): keep the
         // picture already on screen.
-        let key = PictureKey::of(&self.st.snapshot, &frame);
+        let key = PictureKey::of(&self.st.snapshot, &frame, screen);
         self.catching_up = !frame.complete;
         if self.monitor_key.as_ref() == Some(&key) && self.monitor_view.is_some() {
             let scope_due = self.scopes_wanted && self.scope_key.as_ref() != Some(&(key.clone(), self.view.scope));
@@ -690,6 +749,7 @@ impl EditorUi {
             c.set_importer(importer.clone());
             c
         });
+        comp.set_screen(screen);
         commands.push(comp.encode(device, queue, &frame.plan, &frame.layers, frame.seq_size, frame.space));
         self.catching_up = !frame.complete;
         self.errors.append(&mut comp.errors);
@@ -871,7 +931,12 @@ impl EditorUi {
                 ui.space(4.0);
                 about(ui, c.about());
                 if c != Default::default() {
-                    about(ui, "Ordinary footage and titles keep their normal brightness. The monitor here shows the picture without HDR.");
+                    let monitor = match (self.screen_can_hdr(), self.wants_hdr()) {
+                        (_, true) => "The monitor shows the highlights, as far as this screen can.",
+                        (true, false) => "To see the highlights in the monitor, turn on HDR Preview in the View menu.",
+                        (false, _) => "This screen cannot show the highlights.",
+                    };
+                    about(ui, &format!("Ordinary footage and titles keep their normal brightness. {monitor}"));
                 }
             } else {
                 about(ui, "Standard (Rec.709). For HDR, choose HEVC or ProRes.");
@@ -1656,10 +1721,12 @@ struct PictureKey {
     proxies: bool,
     complete: bool,
     pictures: Vec<usize>,
+    /// For an HDR screen: how bright that is, in twentieths of white.
+    screen: Option<u32>,
 }
 
 impl PictureKey {
-    fn of(snapshot: &ve_engine::Snapshot, f: &ve_engine::Frame) -> Self {
+    fn of(snapshot: &ve_engine::Snapshot, f: &ve_engine::Frame, screen: Option<f32>) -> Self {
         fn walk(layers: &[ve_render::RenderLayer], out: &mut Vec<usize>) {
             for l in layers {
                 match &l.source {
@@ -1681,6 +1748,7 @@ impl PictureKey {
             proxies: f.plan.proxies,
             complete: f.complete,
             pictures,
+            screen: screen.map(|h| (h * 20.0).round() as u32),
         }
     }
 }

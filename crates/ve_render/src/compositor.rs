@@ -470,7 +470,8 @@ const MASK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R16Float;
 const DISPLAY: &str = r#"
 struct Display {
     // Columns of the working → output primaries matrix; w0.w: 0 for
-    // Rec.709, 1 for HLG, 2 for PQ.
+    // Rec.709, 1 for HLG, 2 for PQ, 3 for an HDR screen, whose brightest
+    // is then w1.w times white.
     w0: vec4<f32>,
     w1: vec4<f32>,
     w2: vec4<f32>,
@@ -501,10 +502,27 @@ fn to_hlg(v: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(hlg_code(e.r), hlg_code(e.g), hlg_code(e.b));
 }
 
+// Light for a screen that shows some above white, `most` times it: up to
+// white exactly the monitor's signal, beyond it sRGB's own curve carried on
+// (as such screens take it), and near the top rolled off, keeping its hue.
+// Colours outside Rec.709 are below zero, and stay so.
+fn to_screen(v: vec3<f32>, most: f32) -> vec3<f32> {
+    let knee = max(0.75 * most, 1.0);
+    let peak = max(v.r, max(v.g, v.b));
+    var x = v;
+    if (peak > knee) {
+        let room = max(most - knee, 1e-3);
+        x = v * ((knee + room * (1.0 - exp((knee - peak) / room))) / peak);
+    }
+    let e = pow(abs(x), vec3<f32>(1.0 / 2.4));
+    return sign(x) * select(e, 1.055 * e - 0.055, abs(x) > vec3<f32>(1.0));
+}
+
 // The output signal, over black: for the monitor, Rec.709 and BT.1886 (2.4).
 fn display_signal(uv: vec2<f32>) -> vec4<f32> {
     let c = textureSample(work, samp, uv);
     let m = mat3x3<f32>(d.w0.xyz, d.w1.xyz, d.w2.xyz);
+    if (d.w0.w > 2.5) { return vec4<f32>(to_screen(m * c.rgb, d.w1.w), 1.0); }
     if (d.w0.w > 1.5) { return vec4<f32>(to_pq(m * c.rgb), 1.0); }
     if (d.w0.w > 0.5) { return vec4<f32>(to_hlg(m * c.rgb), 1.0); }
     let rgb = clamp(m * c.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
@@ -936,6 +954,9 @@ pub struct Compositor {
     deep_output: bool,
     /// What signal the output is.
     color: OutputColor,
+    /// The output is for an HDR screen that shows this many times white.
+    screen: Option<f32>,
+    display_screen: wgpu::RenderPipeline,
     /// Small pictures decoded straight to their mip level (tests compare
     /// with the whole decode).
     box_decode: bool,
@@ -1065,6 +1086,7 @@ impl Compositor {
         let mask_keep = pipeline(device, &mask_src, "vs_full", "fs_keep", &decode_layout, WORKING_FORMAT, both(wgpu::BlendFactor::Zero, wgpu::BlendFactor::SrcAlpha));
         let mask_before = pipeline(device, &mask_src, "vs_full", "fs_before", &decode_layout, WORKING_FORMAT, both(wgpu::BlendFactor::One, wgpu::BlendFactor::One));
         let display = pipeline(device, &format!("{COMMON}{DISPLAY}"), "vs_full", "fs_display", &one_layout, DISPLAY_FORMAT, None);
+        let display_screen = pipeline(device, &format!("{COMMON}{DISPLAY}"), "vs_full", "fs_display", &one_layout, WORKING_FORMAT, None);
         let display_deep = pipeline(device, &format!("{COMMON}{DISPLAY}"), "vs_full", "fs_display_deep", &one_layout, DEEP_FORMAT, None);
         let mip = pipeline(device, &format!("{COMMON}{MIP}"), "vs_full", "fs_mip", &one_layout, WORKING_FORMAT, None);
         let reduce = pipeline(device, &format!("{COMMON}{MIP}"), "vs_full", "fs_reduce", &one_layout, WORKING_FORMAT, None);
@@ -1087,6 +1109,8 @@ impl Compositor {
             display_deep,
             deep_output: false,
             color: OutputColor::Rec709,
+            screen: None,
+            display_screen,
             box_decode: true,
             owed: Vec::new(),
             mip,
@@ -1119,6 +1143,19 @@ impl Compositor {
     /// HDR footage's are rolled off as it is decoded).
     pub fn set_output_color(&mut self, color: OutputColor) {
         self.color = color;
+    }
+
+    /// Make the output a picture for an HDR screen, which can show things
+    /// `headroom` times as bright as white: 16-bit float, white at 1.0 and
+    /// highlights above it. What is no brighter than white is as ever; at a
+    /// headroom of 1, so is all of it. `None`: the usual 8-bit monitor.
+    pub fn set_screen(&mut self, headroom: Option<f32>) {
+        self.screen = headroom.map(|h| h.clamp(1.0, 64.0));
+    }
+
+    /// Whether highlights above white are of any use to the output.
+    fn keeps_highlights(&self) -> bool {
+        self.screen.map_or(self.color.is_hdr(), |h| h > 1.05)
     }
 
     /// Off: decode every picture whole and build its mip chain, as before
@@ -1332,7 +1369,7 @@ impl Compositor {
         if Self::target(&mut self.work, device, "work", w, h, WORKING_FORMAT, target_usage) {
             self.display_bg = None;
         }
-        let out_format = if self.deep_output { DEEP_FORMAT } else { DISPLAY_FORMAT };
+        let out_format = if self.screen.is_some() { WORKING_FORMAT } else if self.deep_output { DEEP_FORMAT } else { DISPLAY_FORMAT };
         Self::target(&mut self.out, device, "monitor", w, h, out_format, target_usage);
         let mut enc = device.create_command_encoder(&Default::default());
         let work = self.work.as_ref().unwrap().view.clone();
@@ -1342,7 +1379,7 @@ impl Compositor {
         self.draw(device, queue, &mut enc, &work, (w, h), layers, seq_size, space, &mut next);
         self.pay(&mut enc, &work);
         // Display.
-        let to_display = match (space, self.color.is_hdr()) {
+        let to_display = match (space, self.color.is_hdr() && self.screen.is_none()) {
             (WorkingSpace::AcesCg, false) => ap1_to_709(),
             (WorkingSpace::LinearRec709, false) => IDENTITY,
             (space, true) => inverse(primaries_to(space, "bt2020")),
@@ -1353,6 +1390,9 @@ impl Compositor {
             OutputColor::Hlg => 1.0,
             OutputColor::Pq => 2.0,
         };
+        if let Some(h) = self.screen.filter(|_| self.keeps_highlights()) {
+            (m[0][3], m[1][3]) = (3.0, h);
+        }
         let u: Vec<f32> = m.iter().flatten().copied().collect();
         self.display_buf.set(queue, &u);
         if self.display_bg.is_none() {
@@ -1360,7 +1400,7 @@ impl Compositor {
         }
         {
             let mut pass = begin(&mut enc, &self.out.as_ref().unwrap().view, Some(wgpu::Color::BLACK));
-            pass.set_pipeline(if self.deep_output { &self.display_deep } else { &self.display });
+            pass.set_pipeline(if self.screen.is_some() { &self.display_screen } else if self.deep_output { &self.display_deep } else { &self.display });
             pass.set_bind_group(0, self.display_bg.as_ref(), &[]);
             pass.draw(0..3, 0..1);
         }
@@ -1660,7 +1700,7 @@ impl Compositor {
                 for c in pm {
                     u.extend(c);
                 }
-                u.extend([(1u32 << boxk) as f32, self.color.is_hdr() as u8 as f32, 0.0, 0.0]);
+                u.extend([(1u32 << boxk) as f32, self.keeps_highlights() as u8 as f32, 0.0, 0.0]);
                 self.slots[i].decode_buf.set(queue, &u);
                 if self.slots[i].decode_bg.is_none() {
                     let s = &self.slots[i];

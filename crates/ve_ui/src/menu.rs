@@ -52,6 +52,7 @@ pub enum Action {
     VideoTransition,
     AudioTransition,
     ToggleProxies,
+    ToggleHdr,
     OpenSequence(SequenceId),
     MarkIn,
     MarkOut,
@@ -256,6 +257,9 @@ impl EditorUi {
             .item("Merge with Next Caption", Action::MergeCaptions, None, captions);
         out.push(b.menu("Graphics"));
 
+        if self.screen_can_hdr() {
+            b.check("HDR Preview", Action::ToggleHdr, self.settings().hdr_preview).sep();
+        }
         let open = dock::open_tabs(&self.dock);
         for tab in Tab::ALL {
             b.check(tab.name(), Action::TogglePanel(tab), open.contains(&tab));
@@ -331,6 +335,7 @@ impl EditorUi {
             Action::VideoTransition => self.apply_default_transition(TrackKind::Video),
             Action::AudioTransition => self.apply_default_transition(TrackKind::Audio),
             Action::ToggleProxies => self.toggle_proxies(),
+            Action::ToggleHdr => self.toggle_hdr_preview(),
             Action::OpenSequence(id) => self.open_sequence(*id),
             Action::MarkIn => self.mark_in(),
             Action::MarkOut => self.mark_out(),

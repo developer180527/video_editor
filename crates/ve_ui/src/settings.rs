@@ -24,6 +24,10 @@ pub struct Settings {
     /// quality (Premiere's "paused resolution").
     #[serde(default = "yes")]
     pub paused_full: bool,
+    /// Show highlights above white on screens that can (HDR footage as it
+    /// is, not rolled off). Costs memory and power while it is on.
+    #[serde(default)]
+    pub hdr_preview: bool,
     /// Snapping at startup.
     pub snap: bool,
     /// Linked selection at startup.
@@ -78,6 +82,7 @@ impl Default for Settings {
             use_proxies: false,
             proxy_height: 540,
             paused_full: true,
+            hdr_preview: false,
             snap: true,
             linked_selection: true,
             transition_seconds: 1.0,
@@ -151,6 +156,9 @@ pub(crate) fn panel(ui: &mut Ui, app: &mut EditorUi) {
     commit |= heights[size] != s.proxy_height;
     s.proxy_height = heights[size];
     commit |= row(ui, "Full quality when paused", |ui| ui.checkbox_keyed("set-paused-full", "", &mut s.paused_full).clicked);
+    if app.screen_can_hdr() {
+        commit |= row(ui, "HDR preview", |ui| ui.checkbox_keyed("set-hdr", "", &mut s.hdr_preview).clicked);
+    }
     ui.space(10.0);
 
     ui.text_with("Timeline", t.metrics.font_size_heading, t.palette.text);

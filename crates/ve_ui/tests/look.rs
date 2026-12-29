@@ -1831,3 +1831,105 @@ fn export_dialog_offers_hdr() {
     app.start_export(std::path::Path::new("/tmp/hiking"));
     assert!(app.engine.jobs().list().pop().unwrap().detail.ends_with("H.264 (MP4)"));
 }
+
+/// The window drawn by the GPU as the shell does it, HDR preview switched on
+/// and off as it goes: pictures keep their places, the interface its colours,
+/// and what is brighter than white in the monitor is so in the window.
+#[test]
+fn hdr_preview_in_the_window() {
+    if std::env::var_os("VE_NO_GPU").is_some() {
+        return eprintln!("skipped: VE_NO_GPU");
+    }
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { force_fallback_adapter: std::env::var_os("VE_GPU_FALLBACK").is_some(), ..Default::default() })) else { return eprintln!("skipped: no GPU") };
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+    let mut app = editor();
+    // White bars' worth of light, tripled: a matte, 1.6 stops up.
+    let seq = app.engine.snapshot().active().unwrap().clone();
+    let plugins = app.engine.plugins();
+    let find = |id| ve_engine::intrinsic::plugin_ref(id);
+    let mut matte = ve_engine::make_generator_clip(&plugins, &seq.format, &find(ve_engine::intrinsic::COLOR_MATTE), Time::from_seconds(5)).unwrap();
+    Arc::make_mut(&mut matte.effects[0]).params.insert("color".into(), Param::Constant(Value::Color([1.0; 4])));
+    let grade = Effect { id: EffectId::new(), plugin: find(ve_engine::intrinsic::GRADE), enabled: true, params: [("exposure".to_string(), Param::Constant(Value::Float(3f64.log2())))].into_iter().collect(), masks: Default::default() };
+    matte.effects.push_back(Arc::new(grade));
+    app.engine.execute(edit::overwrite(&app.engine.snapshot(), seq.id, Time::ZERO, &[(seq.tracks[1].id, Arc::new(matte))]).unwrap());
+    wait(&app.engine, |c| c.published().undo_label.as_deref() == Some("Overwrite"));
+
+    // A screen without HDR never gets it, whatever the setting.
+    let mut s = app.settings().clone();
+    s.hdr_preview = true;
+    app.load_settings(s);
+    assert!(!app.wants_hdr());
+    app.set_headroom(1.2, 16.0);
+    assert!(app.wants_hdr());
+
+    let mut ui = Ui::with_rasterizer(ve_ui::theme(), ve_ui::ui_font(FONT));
+    let plain = wgpu::TextureFormat::Bgra8Unorm;
+    let mut renderer = libgui_wgpu::Renderer::new(&device, &queue, plain);
+    let mut format = plain;
+    // The colour of the window in the middle of the monitor, and of a button.
+    let mut draw = |app: &mut EditorUi| -> [[f32; 3]; 2] {
+        let want = if app.wants_hdr() { wgpu::TextureFormat::Rgba16Float } else { plain };
+        if want != format {
+            format = want;
+            renderer = libgui_wgpu::Renderer::new(&device, &queue, format);
+            app.renderer_replaced(&device, SurfaceId::MAIN, &mut renderer);
+        }
+        let (w, h) = (2000u32, 1129u32);
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: None, size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+            format, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, view_formats: &[],
+        });
+        for _ in 0..3 {
+            let commands = app.prepare_gpu(&device, &queue, &mut renderer);
+            ui.begin_frame(FrameInfo { screen_size: Vec2::new(w as f32, h as f32), scale: 1.0, dt: 1.0 / 60.0 });
+            app.ui(&mut ui);
+            let out = ui.end_frame();
+            renderer.prepare(&out);
+            let mut enc = device.create_command_encoder(&Default::default());
+            {
+                let view = tex.create_view(&Default::default());
+                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: None,
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
+                    depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None, multiview_mask: None,
+                });
+                renderer.render_batches(&mut pass, &out.draw.batches);
+            }
+            queue.submit(commands.into_iter().chain([enc.finish()]));
+        }
+        let bpp = if format == plain { 4 } else { 8 };
+        let row = (w * bpp).div_ceil(256) * 256;
+        let buf = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (row * h) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+        let mut enc = device.create_command_encoder(&Default::default());
+        enc.copy_texture_to_buffer(tex.as_image_copy(), wgpu::TexelCopyBufferInfo { buffer: &buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None } }, tex.size());
+        queue.submit([enc.finish()]);
+        buf.map_async(wgpu::MapMode::Read, .., |r| r.unwrap());
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let px = buf.get_mapped_range(..).unwrap().to_vec();
+        let r = app.monitor_rect().unwrap();
+        // (The selected tool's button, blue, in the timeline.)
+        [(r.center().x as u32, r.center().y as u32), (657, 822)].map(|(x, y)| {
+            let at = (y * row + x * bpp) as usize;
+            if bpp == 4 { [px[at + 2], px[at + 1], px[at]].map(|v| v as f32 / 255.0) } else { [0, 2, 4].map(|k| half::f16::from_le_bytes([px[at + k], px[at + k + 1]]).to_f32()) }
+        })
+    };
+    let near = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.01);
+    // (Room for 1.2 times: a little above white.)
+    let [monitor, button] = draw(&mut app);
+    assert!(monitor[1] > 1.02 && monitor[1] < 1.1, "{monitor:?}");
+    assert!(button[2] > button[0] + 0.3, "{button:?}");
+    // The screen makes room: brighter. Three times white is 1.61 in sRGB.
+    app.set_headroom(8.0, 16.0);
+    let [monitor, same] = draw(&mut app);
+    assert!(near(monitor, [1.612; 3]) && near(button, same), "{monitor:?} {same:?}");
+    // Off: as ever. And on again.
+    app.perform(&ve_ui::Action::ToggleHdr);
+    assert_eq!(app.take_requests(), [ve_ui::HostRequest::SaveSettings]);
+    let [monitor, same] = draw(&mut app);
+    assert!(near(monitor, [1.0; 3]) && near(button, same), "{monitor:?} {same:?}");
+    app.perform(&ve_ui::Action::ToggleHdr);
+    let [monitor, _] = draw(&mut app);
+    assert!(near(monitor, [1.612; 3]), "{monitor:?}");
+    shot(&mut ui, &mut app, "hdr-preview.png");
+}

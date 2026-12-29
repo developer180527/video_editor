@@ -3178,6 +3178,7 @@ dependencies = [
 name = "ve_render"
 version = "0.1.0"
 dependencies = [
+ "half",
  "pollster 1.0.1",
  "ve_builtins",
  "ve_model",
@@ -3209,12 +3210,14 @@ dependencies = [
 name = "ve_ui"
 version = "0.1.0"
 dependencies = [
+ "half",
  "libgui",
  "libgui_keymap",
  "libgui_soft",
  "libgui_wgpu",
  "platform_headless",
  "png",
+ "pollster 1.0.1",
  "serde",
  "toml",
  "ve_builtins",
