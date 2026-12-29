@@ -29,6 +29,10 @@ pub mod damage;
 mod ios_scene;
 #[cfg(target_os = "ios")]
 mod ios_picker;
+#[cfg(any(target_os = "ios", test))]
+mod inbox;
+#[cfg(target_os = "ios")]
+mod ios_menu;
 #[cfg(target_os = "macos")]
 mod macos;
 
@@ -119,6 +123,23 @@ pub enum MenuEntry {
     Separator,
 }
 
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+/// AppKit's key-equivalent string for a key, if it has one.
+fn key_equivalent(key: libgui::Key) -> Option<String> {
+    use libgui::Key::*;
+    let s = format!("{key:?}");
+    Some(match key {
+        A | B | C | D | E | F | G | H | I | J | K | L | M | N | O | P | Q | R | S | T | U | V | W | X | Y | Z => s.to_lowercase(),
+        Num0 | Num1 | Num2 | Num3 | Num4 | Num5 | Num6 | Num7 | Num8 | Num9 => s[3..].to_string(),
+        Comma => ",".into(),
+        Period => ".".into(),
+        Slash => "/".into(),
+        Minus => "-".into(),
+        Equal => "=".into(),
+        _ => return None,
+    })
+}
+
 /// Who draws a window's buttons, as the app needs to know to draw its bar.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Chrome {
@@ -154,6 +175,8 @@ pub struct WindowGeometry {
 /// app asks of the shell during the frame.
 #[derive(Default)]
 pub struct ShellCtx {
+    menu_bar: bool,
+    menu_reachable: bool,
     dialogs: Vec<FileDialog>,
     chrome: Chrome,
     geometry: WindowGeometry,
@@ -186,7 +209,13 @@ impl ShellCtx {
     /// The menus belong in the system menu bar ([`ShellCtx::set_menu`]),
     /// not in the window.
     pub fn system_menu(&self) -> bool {
-        MAC
+        self.menu_bar
+    }
+
+    /// There is a system menu bar to fill ([`ShellCtx::set_menu`]), whether
+    /// or not it is on screen now (iPadOS hides it in full screen).
+    pub fn has_menu_bar(&self) -> bool {
+        self.menu_bar || self.menu_reachable
     }
 
     /// The system menu bar's menus (macOS; ignored elsewhere). Cheap to call
@@ -231,6 +260,10 @@ pub trait ShellApp {
     fn animating(&self) -> bool {
         false
     }
+    /// The app is on screen again after being in the background (iPadOS),
+    /// where the OS takes away decoder sessions and refuses GPU work:
+    /// anything made of either is to be made again.
+    fn foregrounded(&mut self) {}
     /// A system menu item without a shortcut was chosen.
     fn menu_action(&mut self, _id: u32) {}
     /// The user answered a [`FileDialog`]; empty when cancelled.
@@ -296,6 +329,8 @@ struct Win {
     last: Instant,
     idle: f32,
     visible: bool,
+    /// The app is in the background (iPadOS): nothing is drawn.
+    away: bool,
     title: String,
     batches: Vec<Batch>,
     clear: Color,
@@ -531,6 +566,7 @@ impl<A: ShellApp> Shell<A> {
                 last: Instant::now(),
                 idle: 0.0,
                 visible: true,
+                away: false,
                 title: title.to_string(),
                 batches: Vec::new(),
                 clear,
@@ -605,6 +641,9 @@ impl<A: ShellApp> Shell<A> {
     }
 
     fn draw(&mut self, wid: WindowId) {
+        if self.wins.get(&wid).is_some_and(|w| w.away) {
+            return;
+        }
         let Some(mut w) = self.wins.remove(&wid) else { return };
         let Some(g) = self.gfx.as_ref() else {
             self.wins.insert(wid, w);
@@ -630,8 +669,14 @@ impl<A: ShellApp> Shell<A> {
 
         let dock_wants = self.app.dock().is_some_and(|d| d.needs_frame(w.dock_id));
         let mut platform = PlatformOutput::default();
+        // iPadOS in a window: its buttons over the bar's left end, and the
+        // system's menu bar above. In full screen neither shows.
+        #[cfg(target_os = "ios")]
+        let (windowed, menu_reachable) = (ios_menu::windowed(&w.window), ios_menu::available());
+        #[cfg(not(target_os = "ios"))]
+        let (windowed, menu_reachable): (Option<f32>, bool) = (None, false);
         let chrome = if IOS {
-            Chrome::Os
+            windowed.map_or(Chrome::Os, |inset| Chrome::Leading { inset })
         } else if MAC {
             Chrome::Leading { inset: if w.window.fullscreen().is_some() { 0.0 } else { w.inset } }
         } else {
@@ -643,7 +688,7 @@ impl<A: ShellApp> Shell<A> {
             maximized: w.window.is_maximized(),
         };
         let dark = w.window.theme().map(|t| t == winit::window::Theme::Dark);
-        let mut ctx = ShellCtx { chrome, geometry, dark, ..ShellCtx::default() };
+        let mut ctx = ShellCtx { chrome, geometry, dark, menu_bar: MAC || windowed.is_some(), menu_reachable, ..ShellCtx::default() };
         let (rebuild, animating) = (w.rebuild, self.app.animating());
         // A wake the UI asked for has come: build, whatever libgui's own
         // clock says. (The two measure from slightly different moments; if
@@ -787,6 +832,8 @@ impl<A: ShellApp> Shell<A> {
         if let Some(menus) = ctx.menu.filter(|m| *m != self.menu) {
             #[cfg(target_os = "macos")]
             macos::set_menu(&self.cfg.title, &menus);
+            #[cfg(target_os = "ios")]
+            ios_menu::set(&menus);
             self.menu = menus;
         }
         for d in ctx.dialogs {
@@ -807,8 +854,14 @@ impl<A: ShellApp> Shell<A> {
     /// System menu items chosen since last time: an item with a shortcut
     /// presses it in the focused window; the rest go to the app.
     fn menu_chosen(&mut self, el: &ActiveEventLoop) {
+        #[cfg(target_os = "ios")]
+        let chosen = ios_menu::take_chosen();
         #[cfg(target_os = "macos")]
-        for id in macos::take_chosen() {
+        let chosen = macos::take_chosen();
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        let chosen: Vec<u32> = Vec::new();
+        for id in chosen {
+            #[cfg(target_os = "macos")]
             if id == macos::QUIT {
                 el.exit();
                 return;
@@ -884,6 +937,13 @@ impl<A: ShellApp> ApplicationHandler<UserEvent> for Shell<A> {
             let title = self.cfg.title.clone();
             let size = self.cfg.size;
             self.create_window(el, SurfaceId::MAIN, &title, size, None);
+            #[cfg(target_os = "ios")]
+            {
+                let p = self.proxy.clone();
+                ios_menu::install(Arc::new(move || {
+                    let _ = p.send_event(UserEvent::Wake);
+                }));
+            }
         }
     }
 
@@ -950,6 +1010,22 @@ impl<A: ShellApp> ApplicationHandler<UserEvent> for Shell<A> {
         }
         let dock_id = w.dock_id;
         let origin = w.window.inner_position().ok().map(vec);
+        // iPadOS: off screen, no drawing (GPU work is refused there, and what
+        // it would have drawn is lost); back on it, everything again.
+        if IOS {
+            if let WindowEvent::Occluded(away) = event {
+                w.away = away;
+                if !away {
+                    w.damage = Default::default();
+                    if let Some(c) = &mut w.canvas {
+                        c.forget();
+                    }
+                    w.presented = false;
+                    self.app.foregrounded();
+                }
+            }
+        }
+        let Some(w) = self.wins.get_mut(&wid) else { return };
         match event {
             WindowEvent::CloseRequested => self.close(dock_id),
             // Back from Mission Control, Exposé or another Space too: redraw
@@ -1032,7 +1108,7 @@ impl<A: ShellApp> ApplicationHandler<UserEvent> for Shell<A> {
         for wid in ids {
             let dock_wants = self.app.dock().is_some_and(|d| self.wins.get(&wid).is_some_and(|w| d.needs_frame(w.dock_id)));
             let Some(w) = self.wins.get(&wid) else { continue };
-            if !w.visible {
+            if !w.visible || w.away {
                 continue;
             }
             let scale = w.window.scale_factor() as f32;

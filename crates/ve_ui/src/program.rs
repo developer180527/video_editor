@@ -92,6 +92,11 @@ fn picture(ui: &mut Ui, app: &mut EditorUi) {
     let tex = app.monitor;
     let note = ui.frame_text("Decoding…");
     let catching_up = app.catching_up && !app.engine.is_playing();
+    // A clip that cannot be decoded says so, instead of a silent black frame.
+    let trouble = app.no_picture.as_ref().map(|why| {
+        let why: String = if why.chars().count() > 110 { why.chars().take(109).chain(['…']).collect() } else { why.clone() };
+        (ui.frame_text("No picture"), ui.frame_text(&why))
+    });
     let faint = ui.theme.palette.text_faint;
     let accent = ui.theme.palette.accent;
     let outline = bounds.filter(|_| selected || typing);
@@ -122,6 +127,12 @@ fn picture(ui: &mut Ui, app: &mut EditorUi) {
         }
         if catching_up {
             p.text_left(Rect::new(f.x + 10.0, f.bottom() - 22.0, f.w - 20.0, 16.0), 11.0, faint, note);
+        }
+        if let Some((title, why)) = trouble {
+            let b = Rect::new(f.x + 10.0, f.bottom() - 50.0, (f.w - 20.0).max(0.0), 40.0);
+            p.rect(b, Color::rgba(0.0, 0.0, 0.0, 0.7), 4.0);
+            p.text_left(Rect::new(b.x + 10.0, b.y + 4.0, b.w - 20.0, 16.0), 12.0, Color::WHITE, title);
+            p.text_left(Rect::new(b.x + 10.0, b.y + 20.0, b.w - 20.0, 16.0), 11.0, Color::WHITE.with_alpha(0.75), why);
         }
         if let Some((label, level)) = rec {
             let b = Rect::new(f.x + 10.0, f.y + 10.0, 150.0, 34.0);

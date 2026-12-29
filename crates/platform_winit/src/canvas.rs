@@ -22,6 +22,12 @@ impl Canvas {
         }
     }
 
+    /// What the canvas holds may not be what was drawn (work the GPU refused
+    /// in the background): the next paint makes it anew, all of it.
+    pub fn forget(&mut self) {
+        self.tex = None;
+    }
+
     /// Repaint `damage` of the canvas (made `size` if it is not; then all of
     /// it) and copy the canvas onto `target`.
     #[allow(clippy::too_many_arguments)]

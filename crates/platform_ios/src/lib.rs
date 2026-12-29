@@ -25,8 +25,11 @@ use ve_ports::*;
 
 #[cfg(target_os = "ios")]
 mod audio_session;
+mod files;
 #[cfg(target_os = "ios")]
 mod memory;
+
+pub use files::IosStorage;
 
 pub struct IosSystem {
     start: Instant,
@@ -67,12 +70,15 @@ impl System for IosSystem {
 }
 
 /// Storage inside the app container. `HOME` is the container on iOS.
-pub fn storage() -> FileStorage {
+pub fn storage() -> IosStorage {
     let home = std::env::var("HOME").map(std::path::PathBuf::from).unwrap_or_else(|_| std::env::temp_dir());
-    FileStorage {
-        cache: home.join("Library/Caches"),
-        app_data: home.join("Library/Application Support"),
-        documents: home.join("Documents"),
+    IosStorage {
+        files: FileStorage {
+            cache: home.join("Library/Caches"),
+            app_data: home.join("Library/Application Support"),
+            documents: home.join("Documents"),
+        },
+        home,
     }
 }
 

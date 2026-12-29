@@ -74,6 +74,9 @@ fn editor() -> EditorUi {
     EditorUi::new(client, false)
 }
 
+/// Something done to the editor between two frames, and the input it sends.
+type Change = Box<dyn Fn(&mut EditorUi) -> Vec<InputEvent>>;
+
 struct Shown {
     image: Vec<u8>,
     damage: Damage,
@@ -149,7 +152,7 @@ fn every_change_on_screen_is_repainted() {
     let mut last = frame(&mut app, &mut ui, &mut tracker, Vec::new());
     assert_eq!(last.damage, Damage::Nothing, "an unchanged frame repaints nothing");
 
-    let moves: Vec<(&str, Box<dyn Fn(&mut EditorUi) -> Vec<InputEvent>>)> = vec![
+    let moves: Vec<(&str, Change)> = vec![
         ("playhead moved", Box::new(|app: &mut EditorUi| {
             app.engine.seek(Time::from_seconds(7));
             wait(&app.engine, |c| c.playhead() == Time::from_seconds(7));

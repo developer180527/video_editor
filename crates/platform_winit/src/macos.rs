@@ -12,7 +12,7 @@ use objc2_foundation::{NSPoint, NSString};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
-use crate::{MenuEntry, NativeMenu, Waker};
+use crate::{key_equivalent, MenuEntry, NativeMenu, Waker};
 
 /// Where the traffic lights' left edge goes, and the gap after them.
 const LIGHTS_X: f64 = 13.0;
@@ -134,22 +134,6 @@ pub fn install(waker: Waker) {
 /// Menu items chosen since the last call.
 pub fn take_chosen() -> Vec<u32> {
     std::mem::take(&mut *CHOSEN.lock().unwrap())
-}
-
-/// AppKit's key-equivalent string for a key, if it has one.
-fn key_equivalent(key: libgui::Key) -> Option<String> {
-    use libgui::Key::*;
-    let s = format!("{key:?}");
-    Some(match key {
-        A | B | C | D | E | F | G | H | I | J | K | L | M | N | O | P | Q | R | S | T | U | V | W | X | Y | Z => s.to_lowercase(),
-        Num0 | Num1 | Num2 | Num3 | Num4 | Num5 | Num6 | Num7 | Num8 | Num9 => s[3..].to_string(),
-        Comma => ",".into(),
-        Period => ".".into(),
-        Slash => "/".into(),
-        Minus => "-".into(),
-        Equal => "=".into(),
-        _ => return None,
-    })
 }
 
 fn item(mtm: MainThreadMarker, title: &str, action: Option<Sel>, key: &str) -> Retained<NSMenuItem> {

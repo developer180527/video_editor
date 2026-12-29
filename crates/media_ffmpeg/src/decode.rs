@@ -339,6 +339,9 @@ pub struct VideoDec {
     /// consumer can import them; see [`AvNative`].
     native: bool,
     pub hardware: bool,
+    /// The hardware session has handed out a frame since it was opened: it
+    /// can decode this stream, so an error later means the session was lost.
+    proven: bool,
     /// The newest decoded frame, held back until the next one says how
     /// long it lasts (see `next_frame`).
     pending: Option<VideoFrame>,
@@ -385,20 +388,31 @@ impl VideoDec {
             backoff: Time::ZERO,
             native,
             hardware,
+            proven: false,
             resume_at: Time::ZERO,
             pending: None,
         })
     }
 
-    /// A hardware decoder that opened but cannot decode this stream (a size,
-    /// profile or level the driver refuses: FFmpeg says "not implemented"
-    /// only once frames are sent) is replaced by the software decoder, at
-    /// the same place. Only once: software errors are real errors.
-    fn fall_back_to_software(&mut self, why: MediaError) -> Result<(), MediaError> {
-        let (codec, _) = Codec::open(&self.input, self.stream, false).map_err(|_| why)?;
-        self.codec = codec;
-        self.hardware = false;
-        self.native = false;
+    /// The hardware decoder failed: go on at the same place with another.
+    ///
+    /// - One that had been decoding was **lost**: iPadOS takes every session
+    ///   away when the app leaves the screen. A new hardware session takes
+    ///   over (decoding 4K in software from then on cost ten times the CPU
+    ///   and over a gigabyte).
+    /// - One that never gave a frame **cannot decode this stream** (a size,
+    ///   profile or level the driver refuses: FFmpeg says "not implemented"
+    ///   only once frames are sent), or there is no hardware to be had now:
+    ///   the software decoder. Its errors are real errors.
+    fn recover(&mut self, why: MediaError) -> Result<(), MediaError> {
+        let again = std::mem::take(&mut self.proven).then(|| Codec::open(&self.input, self.stream, true).ok().filter(|(_, hw)| *hw)).flatten();
+        self.codec = match again {
+            Some((codec, _)) => codec,
+            None => {
+                self.hardware = false;
+                Codec::open(&self.input, self.stream, false).map_err(|_| why)?.0
+            }
+        };
         let at = self.resume_at;
         self.codec.seek(&self.input, self.stream, at + self.origin)?;
         self.skip_until = Some(at);
@@ -416,20 +430,22 @@ impl VideoDec {
             // cannot do) inside the one-thread hardware context.
             unsafe { sys::av_frame_unref(f) };
             self.resume_at = start;
-            self.fall_back_to_software(MediaError::Unsupported("software decoder".into()))?;
+            self.proven = false;
+            self.recover(MediaError::Unsupported("software decoder".into()))?;
             return Ok(None);
         }
         let out = self.convert(f);
         unsafe { sys::av_frame_unref(f) };
         match out {
             Ok(v) => {
+                self.proven = self.hardware;
                 self.resume_at = start + self.frame_dur;
                 Ok(Some(Some(v)))
             }
             Err(e) if self.hardware => {
                 self.resume_at = start;
-                self.fall_back_to_software(e)?;
-                Ok(None) // decode on, in software
+                self.recover(e)?;
+                Ok(None) // decode on
             }
             Err(e) => Err(e),
         }
@@ -769,7 +785,7 @@ impl VideoDec {
             let more = match self.codec.next(&self.input, self.stream) {
                 Ok(m) => m,
                 Err(e) if self.hardware => {
-                    self.fall_back_to_software(e)?;
+                    self.recover(e)?;
                     continue;
                 }
                 Err(e) => return Err(e),

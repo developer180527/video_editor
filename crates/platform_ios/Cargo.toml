@@ -7,6 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+ve_model.workspace = true
 ve_ports.workspace = true
 platform_headless.workspace = true
 audio_cpal.workspace = true

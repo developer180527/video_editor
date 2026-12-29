@@ -246,6 +246,9 @@ pub struct EditorUi {
     importer: Option<std::sync::Arc<dyn ve_render::TextureImporter>>,
     /// The monitor shows a frame still being decoded: keep drawing.
     catching_up: bool,
+    /// Why the Program monitor's picture is missing something: the first
+    /// clip that cannot be decoded, and what is wrong.
+    no_picture: Option<String>,
     /// Meter levels with fall-off, dBFS.
     pub(crate) meter_db: [f32; 2],
     /// The GPU, kept for exports.
@@ -394,6 +397,7 @@ impl EditorUi {
             scope_key: None,
             importer: None,
             catching_up: false,
+            no_picture: None,
             meter_db: [-96.0; 2],
             gpu: None,
             announced: Default::default(),
@@ -581,6 +585,7 @@ impl EditorUi {
             }
         }
         let Some(frame) = self.engine.frame(quality) else { return };
+        self.no_picture = frame.missing.first().cloned();
         // Nothing new to show (the UI redrew for something else): keep the
         // picture already on screen.
         let key = PictureKey::of(&self.st.snapshot, &frame);
@@ -638,6 +643,15 @@ impl EditorUi {
                 }
             }
         }
+    }
+
+    /// The app is back on screen after the background (iPadOS): new decoder
+    /// sessions, and the monitors drawn again (GPU work given there was refused).
+    pub fn foregrounded(&mut self) {
+        self.engine.video().reopen();
+        self.monitor_key = None;
+        self.source_key = None;
+        self.scope_key = None;
     }
 
     /// Whether the host must draw every display refresh. Never: what moves
@@ -1002,7 +1016,7 @@ impl EditorUi {
     /// press empty space there to move the window.
     pub fn title_strip(&self, surface: SurfaceId) -> f32 {
         if surface == SurfaceId::MAIN {
-            topbar::HEIGHT
+            topbar::height(self)
         } else {
             self.tab_height
         }

@@ -10,18 +10,29 @@ use crate::{EditorUi, HostRequest, WindowAction, WindowControls};
 
 /// The bar's height.
 pub const HEIGHT: f32 = 38.0;
+/// Its height in a window on iPadOS, whose window buttons sit lower.
+const HEIGHT_TOUCH_WINDOW: f32 = 48.0;
 /// One drawn window button's width, as Chrome and Windows draw them.
 const BUTTON_W: f32 = 46.0;
 /// All three drawn window buttons.
 pub const CONTROLS_W: f32 = BUTTON_W * 3.0;
 
+/// The bar's height as `app`'s main window is framed now.
+pub fn height(app: &EditorUi) -> f32 {
+    match app.frame.controls {
+        WindowControls::Leading { .. } if app.touch => HEIGHT_TOUCH_WINDOW,
+        _ => HEIGHT,
+    }
+}
+
 pub fn bar(ui: &mut Ui, app: &mut EditorUi) {
+    let height = height(app);
     let controls = app.frame.controls;
     // Drawn window buttons sit flush with the window's right edge.
     let right = if matches!(controls, WindowControls::Drawn { .. }) { 0.0 } else { 10.0 };
     let row = Layout::row()
         .width(Size::Grow(1.0))
-        .height(Size::Fixed(HEIGHT))
+        .height(Size::Fixed(height))
         .padding(Insets { left: 10.0, top: 0.0, right, bottom: 0.0 })
         .gap(6.0)
         .align(Align::Start, Align::Center);
@@ -66,7 +77,7 @@ pub fn bar(ui: &mut Ui, app: &mut EditorUi) {
         }
         if let WindowControls::Drawn { maximized } = controls {
             ui.space(4.0);
-            for a in window_controls(ui, maximized, HEIGHT) {
+            for a in window_controls(ui, maximized, height) {
                 app.window_actions.push((SurfaceId::MAIN, a));
             }
         }
@@ -121,7 +132,7 @@ fn title(ui: &mut Ui, app: &EditorUi) {
     let name = ui.frame_text(&app.snap().name);
     let state = ui.frame_text(if app.st.dirty { " - Edited" } else { "" });
     let size = 14.0;
-    let rect = Rect::new(0.0, 0.0, ui.screen_size().x, HEIGHT);
+    let rect = Rect::new(0.0, 0.0, ui.screen_size().x, height(app));
     ui.add_leaf_at(id, rect, LeafOptions::default(), move |p, rect| {
         let (w, sw) = (p.measure(size, name).x, p.measure(size, state).x);
         let x = (rect.center().x - (w + sw) / 2.0).round();

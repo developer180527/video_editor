@@ -1895,6 +1895,7 @@ dependencies = [
  "audio_cpal",
  "objc2 0.5.3",
  "platform_headless",
+ "ve_model",
  "ve_ports",
 ]
 
@@ -1903,6 +1904,7 @@ name = "platform_winit"
 version = "0.1.0"
 dependencies = [
  "arboard",
+ "block2 0.5.1",
  "bytemuck",
  "libc",
  "libgui",

@@ -25,6 +25,9 @@ const HINT_LIFE: Duration = Duration::from_secs(2);
 /// frames stay cached). Decoders hold threads, memory and, on Apple, a
 /// limited number of hardware sessions.
 const IDLE: Duration = if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(30) };
+/// After a failure, how long until the decoder is tried again (doubling to
+/// eight times this while it keeps failing).
+const RETRY: Duration = Duration::from_millis(500);
 
 /// The result of asking for a frame.
 pub enum Lookup {
@@ -80,7 +83,13 @@ struct State {
     upcoming: Option<(Time, std::time::Instant)>,
     /// When a frame was last asked for.
     asked: Option<std::time::Instant>,
+    /// Why there is no picture: the last attempt to decode failed. Cleared by
+    /// the next frame; while one is asked for, the worker keeps trying.
     error: Option<String>,
+    /// When it failed, and how many times in a row.
+    failed: Option<(std::time::Instant, u32)>,
+    /// Start over with a new decoder (`VideoPool::reopen`).
+    reopen: bool,
     closed: bool,
     /// Lane mode (see `VideoPool::set_lanes`): the source cut into spans.
     spans: Option<Spans>,
@@ -378,8 +387,8 @@ impl VideoPool {
         let src = self.source(media);
         let mut st = src.state.lock().unwrap();
         st.asked = Some(std::time::Instant::now());
-        if let Some(e) = &st.error {
-            return Lookup::Failed(e.clone());
+        if st.error.is_some() {
+            src.wake.notify_all(); // someone still wants it: try again
         }
         if st.want != Some(t) {
             if let Some(prev) = st.want {
@@ -393,6 +402,7 @@ impl VideoPool {
         }
         let found = match st.covering(t).or_else(|| st.past_end(t)) {
             Some(f) => Lookup::Exact(f.clone()),
+            None if st.error.is_some() => Lookup::Failed(st.error.clone().unwrap()),
             None => st.nearest(t).map_or(Lookup::Pending, |f| Lookup::Nearest(f.clone())),
         };
         st.waiting = !matches!(found, Lookup::Exact(_));
@@ -446,6 +456,16 @@ impl VideoPool {
     pub fn close(&self, media: &MediaRef) {
         if let Some(s) = self.sources.lock().unwrap().remove(media) {
             s.state.lock().unwrap().closed = true;
+            s.wake.notify_all();
+        }
+    }
+
+    /// Every source starts over with a new decoder, keeping its decoded
+    /// frames: the app is back on screen after the OS took the hardware
+    /// sessions away, or files that could not be read may be there now.
+    pub fn reopen(&self) {
+        for s in self.sources.lock().unwrap().values() {
+            s.state.lock().unwrap().reopen = true;
             s.wake.notify_all();
         }
     }
@@ -504,9 +524,28 @@ fn sliver(f: &VideoFrame) -> Time {
 }
 
 fn worker(pool: std::sync::Weak<VideoPool>, src: Arc<Source>, media: MediaRef) {
+    let gpu_pool = pool.clone();
+    // A failure ends the attempt, never the worker: what went wrong may pass
+    // (a session lost to the background, a file on a disk that is back), and
+    // a worker that ended left the clip black, its sound playing on, until
+    // the app was restarted.
     let fail = |msg: String| {
-        src.state.lock().unwrap().error = Some(msg);
+        let mut st = src.state.lock().unwrap();
+        let times = st.failed.map_or(0, |(_, n)| n) + 1;
+        if times == 1 {
+            eprintln!("video {}: {msg}", media.0);
+        }
+        st.error = Some(msg);
+        st.failed = Some((std::time::Instant::now(), times));
+        drop(st);
         src.wake.notify_all();
+        // Show it; and a few looks more, which try again. After that a paused
+        // editor sleeps, and tries when something is next wanted.
+        if times <= 3 {
+            if let Some(p) = gpu_pool.upgrade() {
+                p.wake_ui();
+            }
+        }
     };
     let Some(p) = pool.upgrade() else { return };
     let (storage, backend, budget) = (p.storage.clone(), p.media.clone(), p.budget);
@@ -530,6 +569,26 @@ fn worker(pool: std::sync::Weak<VideoPool>, src: Arc<Source>, media: MediaRef) {
                 }
                 if std::mem::take(&mut st.restart) {
                     pos = None;
+                }
+                if std::mem::take(&mut st.reopen) {
+                    dec = None;
+                    pos = None;
+                    st.failed = None;
+                    st.end = None;
+                }
+                // After a failure: again once someone asks, and not at once
+                // (nor on a timer nobody is waiting for).
+                if let Some((at, times)) = st.failed {
+                    let due = at + RETRY * (1 << times.min(4)) / 2;
+                    let now = std::time::Instant::now();
+                    if st.asked.is_none_or(|a| a <= at) {
+                        st = src.wake.wait(st).unwrap();
+                        continue;
+                    }
+                    if now < due {
+                        st = src.wake.wait_timeout(st, due - now).unwrap().0;
+                        continue;
+                    }
                 }
                 if let Some(t) = st.want {
                     let missing = st.covering(t).is_none() && st.past_end(t).is_none();
@@ -577,7 +636,10 @@ fn worker(pool: std::sync::Weak<VideoPool>, src: Arc<Source>, media: MediaRef) {
             });
             match opened {
                 Ok(d) => dec = Some(d),
-                Err(e) => return fail(e),
+                Err(e) => {
+                    fail(e);
+                    continue;
+                }
             }
         }
         let (_, d) = dec.as_mut().unwrap();
@@ -588,7 +650,10 @@ fn worker(pool: std::sync::Weak<VideoPool>, src: Arc<Source>, media: MediaRef) {
             d.keep_lead_in(last_seek.is_some_and(|l| target < l));
             last_seek = Some(target);
             if let Err(e) = d.seek(target) {
-                return fail(e.to_string());
+                fail(e.to_string());
+                dec = None;
+                pos = None;
+                continue;
             }
             pos = None;
         }
@@ -604,6 +669,8 @@ fn worker(pool: std::sync::Weak<VideoPool>, src: Arc<Source>, media: MediaRef) {
                 let fresh;
                 {
                     let mut st = src.state.lock().unwrap();
+                    st.error = None;
+                    st.failed = None;
                     // Only someone who was shown a stand-in needs waking:
                     // playback that keeps up asks for each frame on time.
                     fresh = st.waiting && st.want.is_some_and(|t| key <= t && t < f.pts + f.duration);
@@ -626,13 +693,22 @@ fn worker(pool: std::sync::Weak<VideoPool>, src: Arc<Source>, media: MediaRef) {
                 // decoder is not asked again until something else is wanted.
                 let end = pos.unwrap_or(target);
                 pos = Some(end);
-                src.state.lock().unwrap().end = Some(end);
+                {
+                    let mut st = src.state.lock().unwrap();
+                    st.end = Some(end);
+                    st.error = None;
+                    st.failed = None;
+                }
                 src.wake.notify_all();
                 if let Some(p) = pool.upgrade() {
                     p.wake_ui();
                 }
             }
-            Err(e) => return fail(e.to_string()),
+            Err(e) => {
+                fail(e.to_string());
+                dec = None;
+                pos = None;
+            }
         }
     }
 }
@@ -1139,5 +1215,93 @@ mod tests {
         let n = decoded.load(Ordering::SeqCst);
         eprintln!("{n} frames decoded to read 300 backwards");
         assert!(n <= 330, "decoded {n} frames to read 300 backwards");
+    }
+
+    /// `Fake`, but while `down` it cannot be opened or decoded: a session the
+    /// OS took away, a file that is not there.
+    struct Flaky {
+        fake: Fake,
+        down: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    struct FlakyDec(Box<dyn VideoDecoder>, Arc<std::sync::atomic::AtomicBool>);
+
+    impl VideoDecoder for FlakyDec {
+        fn seek(&mut self, t: Time) -> Result<(), MediaError> {
+            self.0.seek(t)
+        }
+        fn next_frame(&mut self) -> Result<Option<VideoFrame>, MediaError> {
+            if self.1.load(Ordering::SeqCst) {
+                return Err(MediaError::Other("session lost".into()));
+            }
+            self.0.next_frame()
+        }
+    }
+
+    impl MediaBackend for Flaky {
+        fn name(&self) -> &str {
+            "flaky"
+        }
+        fn probe(&self, r: &Resolved) -> Result<ve_model::MediaInfo, MediaError> {
+            self.fake.probe(r)
+        }
+        fn open_video(&self, r: &Resolved) -> Result<Box<dyn VideoDecoder>, MediaError> {
+            if self.down.load(Ordering::SeqCst) {
+                return Err(MediaError::Other("no such file".into()));
+            }
+            Ok(Box::new(FlakyDec(self.fake.open_video(r)?, self.down.clone())))
+        }
+        fn open_audio(&self, _: &Resolved, _: usize, _: u32, _: u16) -> Result<Box<dyn AudioDecoder>, MediaError> {
+            unimplemented!()
+        }
+        fn open_encoder(&self, _: &Resolved, _: &EncoderSettings) -> Result<Box<dyn Encoder>, MediaError> {
+            unimplemented!()
+        }
+    }
+
+    /// The picture comes back after a failure. The worker used to end at the
+    /// first error, so the clip stayed black, its sound playing on, until the
+    /// app was restarted.
+    #[test]
+    fn a_failed_source_recovers() {
+        let down = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fake = Fake {
+            first: 0,
+            count: 10_000,
+            decoded: Default::default(),
+            alive: Default::default(),
+            trim: 0,
+            keys: None,
+            cost: Duration::ZERO,
+            busy: Default::default(),
+        };
+        let pool = VideoPool::new(Arc::new(AnyFile), Arc::new(Flaky { fake, down: down.clone() }), 40 * FRAME);
+        let m = MediaRef("x".into());
+        let at = |f: i64| RATE.frame_to_time(f);
+        let until = |t: Time, want: fn(&Lookup) -> bool, what: &str| {
+            let start = std::time::Instant::now();
+            while !want(&pool.frame(&m, t)) {
+                assert!(start.elapsed() < WAIT, "{what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        until(at(10), |l| matches!(l, Lookup::Exact(_)), "decodes to begin with");
+        // Lost: said so, for a time whose frame is not kept…
+        down.store(true, Ordering::SeqCst);
+        until(at(2000), |l| matches!(l, Lookup::Failed(_)), "the failure is reported");
+        // …and found again by itself, once it can be, while it is asked for.
+        down.store(false, Ordering::SeqCst);
+        until(at(2000), |l| matches!(l, Lookup::Exact(_)), "the picture never came back");
+        until(at(2100), |l| matches!(l, Lookup::Exact(_)), "and plays on");
+        // Back on screen: at once, without waiting out the pause between tries.
+        down.store(true, Ordering::SeqCst);
+        until(at(5000), |l| matches!(l, Lookup::Failed(_)), "failed again");
+        std::thread::sleep(Duration::from_millis(1200)); // tries on, further apart
+        let _ = pool.frame(&m, at(5000));
+        down.store(false, Ordering::SeqCst);
+        let start = std::time::Instant::now();
+        pool.reopen();
+        until(at(5000), |l| matches!(l, Lookup::Exact(_)), "reopened");
+        assert!(start.elapsed() < Duration::from_millis(400), "{:?}", start.elapsed());
     }
 }

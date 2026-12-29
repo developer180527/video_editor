@@ -152,7 +152,7 @@ impl ShellApp for App {
                 });
             }
         }
-        if surface == SurfaceId::MAIN && shell.system_menu() {
+        if surface == SurfaceId::MAIN && shell.has_menu_bar() {
             let menus = self.ui.menus();
             shell.set_menu(native_menus(menus, &mut self.menu_actions));
         }
@@ -185,6 +185,10 @@ impl ShellApp for App {
                 HostRequest::ExportAs { default_name, extension } => FileDialog::SaveMedia { default_name, extension },
             });
         }
+    }
+
+    fn foregrounded(&mut self) {
+        self.ui.foregrounded();
     }
 
     fn menu_action(&mut self, id: u32) {

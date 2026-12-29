@@ -1,6 +1,7 @@
 //! The iPadOS document picker, for Import and Open. Files are picked in
-//! *import* mode: iOS copies them into the app's sandbox, so the engine can
-//! read them by path like any other file. (Opening in place, with
+//! *import* mode: iOS copies them into the app's temporary folder, and they
+//! are moved from there into Documents (`inbox`), so the engine can read
+//! them by path like any other file, now and next time. (Opening in place, with
 //! security-scoped bookmarks kept in the project, is the next step.)
 //!
 //! Saving needs no picker: projects go to the app's Documents folder, which
@@ -24,6 +25,11 @@ static PENDING: Mutex<Option<(FileDialog, EventLoopProxy<UserEvent>)>> = Mutex::
 
 fn finish(paths: Vec<PathBuf>) {
     if let Some((d, proxy)) = PENDING.lock().unwrap().take() {
+        let docs = PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Documents");
+        // Projects beside the app's own (a later Save goes to the same
+        // file); media in a folder of its own.
+        let dir = if matches!(d, FileDialog::OpenProject) { docs } else { docs.join("Media") };
+        let paths = paths.iter().map(|p| crate::inbox::keep(p, &dir)).collect();
         let _ = proxy.send_event(UserEvent::Picked(d, paths));
     }
 }
