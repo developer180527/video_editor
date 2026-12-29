@@ -7,13 +7,14 @@ exclude = ["third_party"]
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-# libgui's GPU crates need 1.90.
-rust-version = "1.90"
+# The text crates (parley) need 1.96.
+rust-version = "1.96"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 # Ours
 ve_time = { path = "crates/ve_time" }
+ve_text = { path = "crates/ve_text" }
 ve_model = { path = "crates/ve_model" }
 ve_command = { path = "crates/ve_command" }
 ve_ports = { path = "crates/ve_ports" }
@@ -56,7 +57,11 @@ rfd = "0.17"
 rtrb = "0.4"
 bindgen = "0.72"
 imbl = { version = "7", features = ["serde"] }
-fontdue = "0.9"
+# Text: shaping and layout, the system's fonts, glyph drawing. Fontconfig is
+# looked for when the app runs (Linux), so building needs no headers for it.
+parley = "0.14"
+fontique = { version = "0.14", features = ["fontconfig-dlopen"] }
+swash = "0.2.11"
 toml = "1"
 ulid = { version = "3", features = ["serde", "std"] }
 

@@ -176,6 +176,10 @@ impl ShellApp for App {
                     self.pick = None;
                     FileDialog::OpenMedia
                 }
+                HostRequest::AddFonts => {
+                    self.pick = None;
+                    FileDialog::OpenFonts
+                }
                 HostRequest::AttachProxy(_) | HostRequest::RelinkMedia(_) => {
                     self.pick = Some(r);
                     FileDialog::OpenMedia
@@ -234,7 +238,7 @@ impl ShellApp for App {
         }
         let e = &self.ui.engine;
         match dialog {
-            FileDialog::OpenMedia => e.import(paths.iter().map(|p| p.to_string_lossy().into_owned()).collect()),
+            FileDialog::OpenMedia | FileDialog::OpenFonts => e.import(paths.iter().map(|p| p.to_string_lossy().into_owned()).collect()),
             FileDialog::OpenProject => e.open(file_ref(&paths[0])),
             FileDialog::SaveMedia { .. } => self.ui.start_export(&paths[0]),
             FileDialog::SaveProject { .. } => {
@@ -305,6 +309,8 @@ impl DockHost for App {
 /// - `VE_PROFILE_PLAY=1`: play, looping, from the start;
 /// - `VE_PROFILE_EXPORT=<file>`: export it to the app's Documents as H.264,
 ///   printing how far it is twice a second;
+/// - `VE_PROFILE_FONTS=1`: print how long the system's fonts took to read,
+///   and which scripts they cannot show;
 /// - `VE_PROFILE_FPS=1`: print frames built and presented each second.
 pub fn profile_setup(engine: &mut Engine) {
     if let Some(name) = std::env::var_os("VE_PROFILE_MEDIA") {
@@ -354,20 +360,50 @@ fn profile_export(ui: &EditorUi) {
     });
 }
 
+/// `VE_PROFILE_FONTS`, above.
+fn profile_fonts() {
+    if std::env::var_os("VE_PROFILE_FONTS").is_none() {
+        return;
+    }
+    const SCRIPTS: [(&str, &str); 26] = [
+        ("Cyrillic", "Привет"), ("Greek", "Καλημέρα"), ("Hindi", "नमस्ते"), ("Bengali", "আপনি"), ("Tamil", "வணக்கம்"), ("Telugu", "నమస్కారం"), ("Kannada", "ನಮಸ್ಕಾರ"),
+        ("Malayalam", "നമസ്കാരം"), ("Gujarati", "નમસ્તે"), ("Punjabi", "ਸਤ ਸ੍ਰੀ"), ("Odia", "ନମସ୍କାର"), ("Sinhala", "ආයුබෝවන්"), ("Thai", "สวัสดี"), ("Lao", "ສະບາຍດີ"),
+        ("Khmer", "ជំរាបសួរ"), ("Burmese", "မင်္ဂလာပါ"), ("Arabic", "مرحبا"), ("Hebrew", "שלום"), ("Chinese", "你好世界"), ("Japanese", "こんにちは世界"), ("Korean", "안녕하세요"),
+        ("Georgian", "გამარჯობა"), ("Armenian", "Բարեւ"), ("Amharic", "ሰላም"), ("Tibetan", "བཀྲ་ཤིས"), ("Emoji", "🎬👍🏽"),
+    ];
+    use ve_engine::text;
+    let t = std::time::Instant::now();
+    text::warm(|| {});
+    while text::families().is_none() {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    eprintln!("[fonts] {} families in {:?}", text::families().map_or(0, |f| f.len()), t.elapsed());
+    for (name, sample) in SCRIPTS {
+        let t = std::time::Instant::now();
+        let b = text::lay_out(sample, &text::Style { size: 60.0, ..Default::default() });
+        let drawn = b.glyphs.iter().filter(|g| text::rasterize(g.face, g.id, 60.0, 0.0, 0.0).is_some()).count();
+        eprintln!("[fonts] {name}: {} of {} glyphs drawn, missing {:?}, {:?}", drawn, b.glyphs.len(), b.missing, t.elapsed());
+    }
+}
+
 /// `icon_png`: the windows' icon where the OS takes one from the app
 /// (Windows, Linux); Apple platforms use the bundle's.
 pub fn run(engine: Engine, touch: bool, icon_png: Option<&'static [u8]>) {
+    profile_fonts();
     let store = Store(engine.platform().storage.clone());
     let settings = store.read(SETTINGS_FILE).and_then(|t| ve_ui::Settings::from_toml(&t)).unwrap_or_default();
     let layout = settings.restore_layout.then(|| store.read(LAYOUT_FILE)).flatten();
     let window = layout.as_ref().and_then(|_| store.read(WINDOW_FILE)).and_then(|t| toml::from_str::<SavedWindow>(&t).ok());
-    let mut cfg = ShellConfig { theme: ve_ui::theme(), icon_png, ..ShellConfig::default() };
+    let mut cfg = ShellConfig { theme: ve_ui::theme(), rasterizer: Some(ve_ui::ui_font), icon_png, ..ShellConfig::default() };
     if let Some(w) = &window {
         cfg.size = Vec2::new(w.width.max(640.0), w.height.max(400.0));
         cfg.position = w.x.zip(w.y);
         cfg.maximized = w.maximized;
     }
     platform_winit::run(cfg, move |waker| {
+        // The system's fonts, before a title or the font menu needs them.
+        let wake = waker.clone();
+        ve_engine::text::warm(move || wake());
         let mut ui = EditorUi::new(engine.spawn(waker), touch);
         profile_export(&ui);
         // Hardware-decoded frames go to the compositor without a copy where

@@ -149,8 +149,17 @@ fn render_surface(app: &mut EditorUi, w: u32, h: u32, name: &str, surface: Surfa
     ui.begin_frame(info);
     app.ui_framed(&mut ui, surface, frame);
     let out = ui.end_frame();
-    let img = SoftRenderer::new().render_to_image(&out, w, h);
+    save(&out, w, h, name);
     drop(out);
+    // Everything the frame showed, cached subtrees and modals included.
+    let nodes = ui.frame_cost().described_nodes();
+    let min = if surface == SurfaceId::MAIN { 120 } else { 20 };
+    assert!(nodes > min, "the window did not build ({nodes} nodes)");
+}
+
+/// Draw a frame into `target/ui-look/<name>`.
+fn save(out: &FrameOutput, w: u32, h: u32, name: &str) {
+    let img = SoftRenderer::new().render_to_image(out, w, h);
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/ui-look");
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join(name);
@@ -160,10 +169,6 @@ fn render_surface(app: &mut EditorUi, w: u32, h: u32, name: &str, surface: Surfa
     enc.set_depth(png::BitDepth::Eight);
     enc.write_header().unwrap().write_image_data(&img.data).unwrap();
     println!("{}", path.display());
-    // Everything the frame showed, cached subtrees and modals included.
-    let nodes = ui.frame_cost().described_nodes();
-    let min = if surface == SurfaceId::MAIN { 120 } else { 20 };
-    assert!(nodes > min, "the window did not build ({nodes} nodes)");
 }
 
 #[test]
@@ -1229,4 +1234,71 @@ fn captions_panel() {
     render(&mut app, 2000, 1129, "captions-style.png", |app| app.view.captions_tab = 1);
     render(&mut app, 1194, 834, "captions-ipad.png", |app| app.view.captions_tab = 0);
     render(&mut app, 2000, 1129, "captions-export.png", |app| app.view.dialog = Some(ve_ui::Dialog::ExportCaptions { track: track.id, format: 0 }));
+}
+
+/// Fonts through the real UI: the font menu opens on the font in use, a
+/// search and a click choose another (one undo step), and what is written in
+/// other scripts reads in the editor's own text.
+#[test]
+fn fonts_are_chosen_and_other_scripts_read() {
+    use ve_engine::text;
+    let mut app = editor();
+    let mut ui = Ui::with_rasterizer(ve_ui::theme(), ve_ui::ui_font(FONT));
+    let seq = app.engine.snapshot().active().unwrap().id;
+    let cue = |a: i64, b: i64, text: &str| ve_engine::captions::Cue { range: ve_time::TimeRange::from_bounds(Time::from_seconds(a), Time::from_seconds(b)), text: text.into(), place: None };
+    let cues = [cue(0, 2, "हम सूरज निकलने से पहले चल पड़े"), cue(2, 4, "غادرنا قبل شروق الشمس (بهدوء)"), cue(4, 6, "日出之前我们就出发了 ok"), cue(6, 8, "日の出前に出発した 🎬"), cue(8, 10, "Nous sommes partis avant l’aube")];
+    let (track, add) = ve_engine::caption_edit::add_track(&app.engine.snapshot(), seq, Default::default(), &cues).unwrap();
+    app.engine.execute(add);
+    wait(&app.engine, |c| c.snapshot().active().unwrap().track(track).is_some());
+    // As the app does at its start (here, waiting for it).
+    let (tx, rx) = std::sync::mpsc::channel();
+    text::warm(move || tx.send(()).unwrap());
+    let _ = rx.recv_timeout(Duration::from_secs(20));
+    let families = text::families().expect("read");
+
+    let show = |app: &mut EditorUi| {
+        let at = app.dock().find_tab(|t| *t == ve_ui::Tab::Captions).unwrap();
+        app.dock_mut().focus_tab(at);
+    };
+    show(&mut app);
+    let draw = |app: &mut EditorUi, ui: &mut Ui, name: &str| {
+        let info = FrameInfo { screen_size: Vec2::new(2000.0, 1129.0), scale: 1.0, dt: 1.0 / 60.0 };
+        for _ in 0..3 {
+            frame(ui, app);
+        }
+        ui.begin_frame(info);
+        app.ui(ui);
+        let out = ui.end_frame();
+        save(&out, 2000, 1129, name);
+    };
+    draw(&mut app, &mut ui, "fonts-captions.png");
+
+    app.view.captions_tab = 1;
+    for _ in 0..3 {
+        frame(&mut ui, &mut app);
+    }
+    let font = |app: &EditorUi| app.engine.snapshot().active().unwrap().track(track).unwrap().1.captions.as_ref().unwrap().style.font.clone();
+    let click = |ui: &mut Ui, app: &mut EditorUi, x: f32, y: f32| {
+        ui.push(InputEvent::PointerMoved { pos: Vec2::new(x, y) });
+        frame(ui, app);
+        for pressed in [true, false] {
+            ui.push(InputEvent::PointerButton { button: PointerButton::Primary, pressed });
+            frame(ui, app);
+        }
+        frame(ui, app);
+    };
+    // The Font row's button, on the Style tab.
+    click(&mut ui, &mut app, 130.0, 211.0);
+    draw(&mut app, &mut ui, "fonts-menu.png");
+    assert!(ui.any_popup_open(), "the font menu is open");
+    // A family this machine has, by name; its row is the first under the search.
+    let want = families.iter().find(|f| *f != "Inter").cloned();
+    let Some(want) = want else { return eprintln!("no other fonts here") };
+    app.view.font_search = want.clone();
+    draw(&mut app, &mut ui, "fonts-search.png");
+    click(&mut ui, &mut app, 220.0, 272.0);
+    wait(&app.engine, |_| !font(&app).is_empty());
+    assert!(font(&app).to_lowercase().contains(&want.to_lowercase()), "{} for {want}", font(&app));
+    app.engine.undo();
+    wait(&app.engine, |_| font(&app).is_empty());
 }

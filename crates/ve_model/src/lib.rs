@@ -37,7 +37,8 @@ use ve_time::{Rate, Time, TimeRange};
 ///    media variants, markers and in/out points, track channel layouts.
 ///    (All new fields have defaults: a schema-2 file reads as is.)
 /// 4: caption tracks. (A schema-3 file reads as is.)
-pub const SCHEMA_VERSION: u32 = 4;
+/// 5: fonts for captions. (A schema-4 file reads as is.)
+pub const SCHEMA_VERSION: u32 = 5;
 
 /// A read-only view of the document, shared across threads.
 pub type Snapshot = Arc<Project>;

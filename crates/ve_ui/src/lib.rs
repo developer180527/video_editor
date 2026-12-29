@@ -13,6 +13,7 @@ mod dock;
 mod editing;
 mod effects;
 mod features;
+mod font_picker;
 mod bands;
 mod captions_panel;
 mod graph;
@@ -31,6 +32,7 @@ mod project;
 pub mod theme;
 mod timeline;
 mod topbar;
+mod ui_font;
 #[allow(dead_code)] // the icon set is a library; not every icon is used yet
 mod widgets;
 
@@ -46,6 +48,7 @@ pub use dock::Tab;
 pub use features::Dialog;
 pub use menu::{Action, Entry, Menu, MenuItem};
 pub use timeline::Hit;
+pub use ui_font::ui_font;
 pub use settings::{Settings, ThemeMode};
 pub use theme::{theme, theme_for, Appearance};
 
@@ -60,6 +63,8 @@ pub const ASSET_PAYLOAD: &str = "asset";
 pub enum HostRequest {
     /// Show the platform's file picker and import what is chosen.
     ImportMedia,
+    /// Pick font files to add; import what is chosen, as media is.
+    AddFonts,
     SaveProjectAs,
     OpenProject,
     /// Ask where to export; answer with [`EditorUi::start_export`].
@@ -194,6 +199,8 @@ pub struct View {
     pub quality: usize,
     pub thumb: f32,
     pub search: String,
+    /// The font menu's filter.
+    pub font_search: String,
     /// The Effects panel's filter.
     pub effects_search: String,
     /// Effect Controls twirls, closed when present.
@@ -345,6 +352,9 @@ pub struct EditorUi {
     pub(crate) caption_shown: Option<ClipId>,
     /// The track and format an open save dialog is for.
     pub(crate) caption_file: Option<(TrackId, ve_engine::CaptionFormat)>,
+    /// Frames left in which the font menu, just opened, scrolls to the font
+    /// in use (its list has no place yet in the first).
+    pub(crate) font_reveal: u8,
     /// Typing in a title's text: one undo step per stretch of typing.
     pub(crate) text_gesture: Option<(ClipId, u64)>,
     /// A colour being picked: one undo step until the picker closes.
@@ -390,6 +400,7 @@ impl EditorUi {
                 quality: 1,
                 thumb: 0.7,
                 search: String::new(),
+                font_search: String::new(),
                 effects_search: String::new(),
                 closed: HashSet::new(),
                 param_edit: None,
@@ -471,6 +482,7 @@ impl EditorUi {
             caption_focus: false,
             caption_shown: None,
             caption_file: None,
+            font_reveal: 0,
             text_gesture: None,
             color_gesture: None,
             errors: Vec::new(),

@@ -13,12 +13,14 @@
 use std::sync::Arc;
 
 use libgui::*;
+use ve_engine::text::Look;
 use ve_engine::{edit, intrinsic, Command};
 use ve_model::*;
 use ve_render::generate::{title_bounds, TitleStyle};
 use ve_time::Time;
 
 use crate::effects::set_at;
+use crate::font_picker::{font_row, Font};
 use crate::theme::REEL;
 use crate::EditorUi;
 
@@ -183,6 +185,20 @@ impl EditorUi {
         self.view.graphics_tab = 1;
     }
 
+    /// A title's font, weight and slant, in one step.
+    pub(crate) fn set_title_font(&mut self, clip: &Clip, f: Font) {
+        let Some(e) = title_effect(clip) else { return };
+        let set = |param: &str, v: Value| Command::SetEffectParam { clip: clip.id, effect: e.id, param: param.into(), value: Some(Param::Constant(v)) };
+        // (The weight says it all: the old Bold switch is let go.)
+        let commands = vec![
+            set("font", Value::Text(f.family)),
+            set("weight", Value::Float(f.look.weight as f64)),
+            set("italic", Value::Bool(f.look.italic)),
+            set("bold", Value::Bool(false)),
+        ];
+        self.run(Command::Batch { label: "Change Font".into(), commands });
+    }
+
     /// Set title parameter `param` of `clip` to `v` (as part of drag
     /// `gesture` when dragging: one undo step per drag).
     pub(crate) fn set_title_param(&mut self, clip: &Clip, param: &str, v: Value, gesture: Option<u64>) {
@@ -305,11 +321,11 @@ fn edit_title(ui: &mut Ui, app: &mut EditorUi, clip: &Arc<Clip>) {
         app.view.graphics_tab = 1;
     }
     ui.section("Text");
+    let mut font = None;
     line(ui, "Font", |ui| {
-        ui.text_with("Inter", t.metrics.font_size, t.palette.text);
-        let mut bold = style.bold;
-        if ui.checkbox_keyed(("eg-bold", cid), "Bold", &mut bold).clicked {
-            set.push(("bold", Value::Bool(bold), false));
+        let now = Font { family: style.font.clone(), look: Look { weight: style.weight, italic: style.italic } };
+        if let Some(f) = font_row(ui, app, &cid.to_string(), &now) {
+            font = Some(f);
         }
     });
     let drags: [(&'static str, &str, f32, f32, std::ops::RangeInclusive<f32>); 3] =
@@ -397,6 +413,9 @@ fn edit_title(ui: &mut Ui, app: &mut EditorUi, clip: &Arc<Clip>) {
         }
     });
 
+    if let Some(f) = font {
+        app.set_title_font(clip, f);
+    }
     for (param, v, drag) in set {
         let gesture = if param == "text" { app.text_gesture.map(|(_, g)| g) } else if drag { Some(app.drag_gesture) } else { None };
         app.set_title_param(clip, param, v, gesture);

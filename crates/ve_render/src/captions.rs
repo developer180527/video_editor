@@ -44,8 +44,8 @@ fn layer(track: &Track, t: Time, size: (u32, u32)) -> Option<Layer> {
     if text.trim().is_empty() {
         return None;
     }
-    let default = CaptionStyle::default();
-    let style = track.captions.as_ref().map_or(&default, |s| &s.style);
+    let default = CaptionSettings::default();
+    let settings = track.captions.as_deref().unwrap_or(&default);
     let plugin = PluginRef { api: PluginApi::Builtin, id: TITLE.into(), major_version: 1 };
     Some(Layer {
         track: track.id,
@@ -53,13 +53,15 @@ fn layer(track: &Track, t: Time, size: (u32, u32)) -> Option<Layer> {
         source: ClipSource::Generator { plugin: plugin.clone() },
         source_time: Time::ZERO,
         clip_time: t - c.timeline_start,
-        effects: vec![ResolvedEffect { plugin, params: caption_params(text, *place, style, size) }],
+        effects: vec![ResolvedEffect { plugin, params: caption_params(text, *place, settings, size) }],
         transition: None,
     })
 }
 
-/// The title parameters that draw `text` in `style` on a picture `size` big.
-pub fn caption_params(text: &str, place: Option<CaptionPlace>, style: &CaptionStyle, size: (u32, u32)) -> Vec<(String, Value)> {
+/// The title parameters that draw `text` in a track's look on a picture
+/// `size` big.
+pub fn caption_params(text: &str, place: Option<CaptionPlace>, settings: &CaptionSettings, size: (u32, u32)) -> Vec<(String, Value)> {
+    let style = &settings.style;
     let (w, h) = (size.0 as f64, size.1 as f64);
     // The shorter side, so upright video gets text that fits its width.
     let k = w.min(h) / 1080.0;
@@ -80,7 +82,11 @@ pub fn caption_params(text: &str, place: Option<CaptionPlace>, style: &CaptionSt
         ("text", Value::Text(text.trim().into())),
         ("size", Value::Float(text_size)),
         ("color", Value::Color(style.color)),
+        ("font", Value::Text(style.font.clone())),
+        ("weight", Value::Int(style.weight as i64)),
         ("bold", Value::Bool(style.bold)),
+        ("italic", Value::Bool(style.italic)),
+        ("language", Value::Text(settings.language.clone())),
         ("position", Value::Vec2([x, y])),
         ("align", Value::Choice(align)),
         ("valign", Value::Choice(valign)),
@@ -123,7 +129,7 @@ mod tests {
         Sequence::new("s", format, [t, Track::new(TrackKind::Video, "V1")])
     }
 
-    fn bounds(text: &str, place: Option<CaptionPlace>, style: &CaptionStyle, size: (u32, u32)) -> [f32; 4] {
+    fn bounds(text: &str, place: Option<CaptionPlace>, style: &CaptionSettings, size: (u32, u32)) -> [f32; 4] {
         title_bounds(&TitleStyle::from_params(&caption_params(text, place, style, size)), size)
     }
 
@@ -161,7 +167,7 @@ mod tests {
 
     #[test]
     fn placed_and_wrapped_within_the_picture() {
-        let style = CaptionStyle::default();
+        let style = CaptionSettings::default();
         let long = "The quick brown fox jumps over the lazy dog, and then it does the very same thing all over again for the camera";
         for size in [(1920, 1080), (3840, 2160), (1080, 1920), (640, 480)] {
             let (w, h) = (size.0 as f32, size.1 as f32);

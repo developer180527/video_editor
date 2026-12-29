@@ -39,6 +39,7 @@ UI or libgui; the UI talks to `ve_engine`, not to its internals.
 | Crate | Role | Depends on |
 |---|---|---|
 | `ve_time` | Exact time: ticks, rates, ranges, timecode | — |
+| `ve_text` | Text in any script: fonts (built-in, the system's, added), shaping, line breaking, fallback, glyph pixels | parley, fontique, swash |
 | `ve_model` | The document; immutable, structurally shared | time |
 | `ve_command` | Every edit as data, with its inverse; undo history | model |
 | `ve_ports` | Traits for everything outside the engine | model |
@@ -210,6 +211,19 @@ burnt-in exports cannot differ. Captions do not lengthen a sequence that has
 anything else in it. SRT and WebVTT are read and written in
 `ve_engine::captions`; an export either burns captions in or writes such files
 beside the video (never over a file that holds something else).
+
+### D20. One text engine, and the font layer is not a port
+`ve_text` lays out and draws every title and caption, and whatever the
+editor's own font lacks in the interface (`ve_ui::UiFont`), so text reads the
+same in the panel, the monitor and the export. It uses fontique for the
+system's fonts on every platform (CoreText, DirectWrite, fontconfig), as wgpu
+is used for the GPU (D8). Inter is built in and always the default: a project
+that uses nothing else looks the same on every machine, and never waits for
+the system's fonts to be read. Letters a font lacks come from the built-in
+one, then the one the system suggests for the script, then any that has them.
+Titles are laid out in sequence pixels and only drawn at the preview's scale,
+so lines break where the export breaks them. Fonts are named, not embedded, in
+projects; one that is not on a machine is shown in Inter and said to be missing.
 
 ## Phases
 

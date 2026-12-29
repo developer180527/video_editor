@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 ve_time.workspace = true
+ve_text.workspace = true
 ve_model.workspace = true
 ve_command.workspace = true
 ve_ports.workspace = true

@@ -13,21 +13,13 @@ use ve_model::Value;
 use ve_ports::{ColorTags, FrameData, PixelFormat, VideoFrame};
 use ve_time::Time;
 
-/// Inter (SIL Open Font License 1.1, from libgui). An app that ships this
-/// must ship `third_party/libgui/assets/Inter-OFL.txt` with it.
-static FONT_DATA: &[u8] = include_bytes!("../../../third_party/libgui/assets/Inter.ttf");
-
-fn font() -> &'static fontdue::Font {
-    static FONT: OnceLock<fontdue::Font> = OnceLock::new();
-    FONT.get_or_init(|| fontdue::Font::from_bytes(FONT_DATA, fontdue::FontSettings::default()).expect("Inter.ttf"))
-}
-
 /// The generator `id`'s picture at `w`×`h` for these parameter values, or
 /// `None` if `id` is not a built-in generator. `scale` is picture pixels
 /// per sequence pixel (below 1 at preview quality): sizes and positions in
 /// the parameters are in sequence pixels.
 pub fn picture(id: &str, params: &[(String, Value)], w: u32, h: u32, scale: f32) -> Option<Arc<VideoFrame>> {
-    let key = format!("{id} {w}x{h} {scale} {params:?}");
+    // (What fonts there are is part of what a title looks like.)
+    let key = format!("{id} {w}x{h} {scale} {} {params:?}", ve_text::generation());
     /// The most recent pictures, newest first, by parameters.
     type Cache = Mutex<Vec<(String, Arc<VideoFrame>)>>;
     static CACHE: OnceLock<Cache> = OnceLock::new();
@@ -74,27 +66,6 @@ pub fn picture(id: &str, params: &[(String, Value)], w: u32, h: u32, scale: f32)
 const CACHE_MIN: usize = 3;
 const CACHE_MAX: usize = 16;
 const CACHE_BYTES: usize = 96 << 20;
-
-/// Whether the built-in font has every letter of `text` (spaces and invisible
-/// marks do not count); the first few it lacks otherwise.
-pub fn missing_letters(text: &str) -> Vec<char> {
-    let mut out: Vec<char> = Vec::new();
-    for ch in text.chars().filter(|c| !c.is_whitespace() && !invisible(*c)) {
-        if font().lookup_glyph_index(ch) == 0 && !out.contains(&ch) {
-            out.push(ch);
-            if out.len() == 8 {
-                break;
-            }
-        }
-    }
-    out
-}
-
-/// Marks that steer text without showing: joiners, directions, the BOM.
-/// Drawn, they would be the font's empty box.
-fn invisible(ch: char) -> bool {
-    ch.is_control() || matches!(ch, '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}')
-}
 
 /// [`picture`]'s pixels as straight RGBA8 rows (for a UI thumbnail).
 pub fn picture_rgba(id: &str, params: &[(String, Value)], w: u32, h: u32, scale: f32) -> Option<Vec<u8>> {
@@ -147,6 +118,13 @@ fn bars(w: u32, h: u32) -> Vec<u8> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct TitleStyle {
     pub text: String,
+    /// The font: a family's name, its weight (100–900) and slant. A family
+    /// this machine lacks is shown in the built-in one.
+    pub font: String,
+    pub weight: u16,
+    pub italic: bool,
+    /// The language, when known: some letters are drawn differently by it.
+    pub language: String,
     pub size: f32,
     pub color: [f32; 4],
     /// The anchor: the block's left edge, centre or right edge (by
@@ -164,8 +142,6 @@ pub struct TitleStyle {
     pub tracking: f32,
     /// Line spacing, percent of the font's.
     pub leading: f32,
-    /// Heavier strokes (Inter ships one weight; this thickens it).
-    pub bold: bool,
     /// Outline: colour and width (px).
     pub stroke: Option<([f32; 4], f32)>,
     /// A box behind the text: colour and padding (px).
@@ -192,6 +168,17 @@ impl TitleStyle {
                 Some(Value::Text(t)) => t,
                 _ => "Title".into(),
             },
+            font: match get("font") {
+                Some(Value::Text(t)) => t,
+                _ => String::new(),
+            },
+            // (Bold came before weights: it is one, unless a heavier is set.)
+            weight: (f("weight", 400.0).clamp(100.0, 900.0) as u16).max(if on("bold") { 700 } else { 0 }),
+            italic: on("italic"),
+            language: match get("language") {
+                Some(Value::Text(t)) => t,
+                _ => String::new(),
+            },
             size: f("size", 96.0),
             color: c("color", [1.0; 4]),
             position: match get("position") {
@@ -209,7 +196,6 @@ impl TitleStyle {
             },
             tracking: f("tracking", 0.0),
             leading: f("leading", 100.0),
-            bold: on("bold"),
             stroke: on("stroke").then(|| (c("stroke_color", [0.0, 0.0, 0.0, 1.0]), f("stroke_width", 4.0))),
             boxed: on("box").then(|| (c("box_color", [0.0, 0.0, 0.0, 0.6]), f("box_padding", 24.0))),
             shadow: on("shadow").then(|| (c("shadow_color", [0.0, 0.0, 0.0, 0.75]), f("shadow_distance", 6.0), f("shadow_softness", 4.0))),
@@ -217,127 +203,43 @@ impl TitleStyle {
     }
 }
 
-/// A title laid out at `scale` (picture px per sequence px): each line's
-/// glyphs and pen positions, and the text block's rectangle.
-struct Layout {
-    /// (character, x of its pen, baseline y).
-    glyphs: Vec<(char, f32, f32)>,
-    size: f32,
-    /// x, y, w, h of the text block.
-    block: [f32; 4],
-}
-
-fn layout(s: &TitleStyle, scale: f32, picture: (f32, f32)) -> Layout {
-    let f = font();
-    let size = (s.size * scale).max(1.0);
-    let metrics = f.horizontal_line_metrics(size);
-    let line_h = metrics.map_or(size * 1.2, |m| m.new_line_size) * (s.leading / 100.0).max(0.1);
-    let ascent = metrics.map_or(size * 0.8, |m| m.ascent);
-    let descent = metrics.map_or(-size * 0.2, |m| m.descent);
-    let track = s.tracking / 1000.0 * size;
-    let width = |line: &str| {
-        let (mut w, mut n) = (0.0, 0usize);
-        for ch in line.chars().filter(|c| !invisible(*c)) {
-            w += f.metrics(ch, size).advance_width;
-            n += 1;
-        }
-        w + track * n.saturating_sub(1) as f32
-    };
-    let mut lines: Vec<&str> = s.text.split('\n').collect();
-    if let Some(limit) = s.wrap {
-        lines = lines.into_iter().flat_map(|l| wrap(l, limit * scale, &width)).collect();
-    }
-    let widths: Vec<f32> = lines.iter().map(|l| width(l)).collect();
-    let block_w = widths.iter().cloned().fold(0.0, f32::max);
-    // The block: its lines' spacing, with the last line's ascent to descent.
-    let block_h = line_h * (lines.len() as f32 - 1.0) + (ascent - descent);
-    let (px, py) = s.position.map_or((picture.0 / 2.0, picture.1 / 2.0), |p| (p[0] * scale, p[1] * scale));
+/// The title's text laid out in sequence pixels, and where its block's top
+/// left is, in a picture `picture` big (sequence pixels too).
+fn layout(s: &TitleStyle, picture: (f32, f32)) -> (ve_text::Block, [f32; 2]) {
+    let block = ve_text::lay_out(
+        &s.text,
+        &ve_text::Style {
+            family: s.font.clone(),
+            weight: s.weight,
+            italic: s.italic,
+            size: s.size.max(1.0),
+            tracking: s.tracking / 1000.0 * s.size,
+            leading: (s.leading / 100.0).max(0.1),
+            wrap: s.wrap,
+            align: [ve_text::Align::Left, ve_text::Align::Center, ve_text::Align::Right][s.align.min(2) as usize],
+            language: s.language.clone(),
+        },
+    );
+    let [px, py] = s.position.unwrap_or([picture.0 / 2.0, picture.1 / 2.0]);
     let left = match s.align {
         0 => px,
-        2 => px - block_w,
-        _ => px - block_w / 2.0,
+        2 => px - block.width,
+        _ => px - block.width / 2.0,
     };
     let top = match s.valign {
-        1 => py - block_h,
+        1 => py - block.height,
         2 => py,
-        _ => py - block_h / 2.0,
+        _ => py - block.height / 2.0,
     };
-    let mut glyphs = Vec::new();
-    for (i, (line, lw)) in lines.iter().zip(&widths).enumerate() {
-        let mut pen = match s.align {
-            0 => left,
-            2 => left + block_w - lw,
-            _ => left + (block_w - lw) / 2.0,
-        };
-        let baseline = top + i as f32 * line_h + ascent;
-        for ch in line.chars().filter(|c| !invisible(*c)) {
-            glyphs.push((ch, pen, baseline));
-            pen += f.metrics(ch, size).advance_width + track;
-        }
-    }
-    Layout { glyphs, size, block: [left, top, block_w, block_h] }
-}
-
-/// `line` in as few lines as fit in `limit`, broken between words (inside
-/// one only where it is wider than the limit by itself) and evenly: two
-/// lines of much the same length read better than one full and one word.
-fn wrap<'a>(line: &'a str, limit: f32, width: &impl Fn(&str) -> f32) -> Vec<&'a str> {
-    let full = width(line);
-    if full <= limit {
-        return vec![line];
-    }
-    let lines = fill(line, limit, width);
-    // The narrowest limit that takes no more lines.
-    let (mut lo, mut hi) = (full / lines.len() as f32, limit);
-    let mut best = lines;
-    for _ in 0..8 {
-        let mid = (lo + hi) / 2.0;
-        let tried = fill(line, mid, width);
-        if tried.len() <= best.len() && tried.iter().all(|l| width(l) <= mid) {
-            best = tried;
-            hi = mid;
-        } else {
-            lo = mid;
-        }
-    }
-    best
-}
-
-/// `line` broken wherever the next word would pass `limit`.
-fn fill<'a>(line: &'a str, limit: f32, width: &impl Fn(&str) -> f32) -> Vec<&'a str> {
-    let mut out = Vec::new();
-    let (mut start, mut end) = (0, 0);
-    // Word ends: each space, and the end of the line.
-    let ends = line.char_indices().filter(|(_, c)| c.is_whitespace() && *c != '\u{a0}').map(|(i, _)| i).chain([line.len()]);
-    for e in ends {
-        if width(line[start..e].trim()) > limit && end > start {
-            out.push(line[start..end].trim());
-            start = end;
-        }
-        // One word wider than the limit: cut it to fit.
-        while width(line[start..e].trim()) > limit {
-            let word = &line[start..e];
-            let skip = word.len() - word.trim_start().len();
-            let cut = word.char_indices().map(|(i, _)| i).filter(|i| *i > skip).take_while(|i| width(word[..*i].trim()) <= limit).last();
-            let first = word[skip..].chars().next().map_or(0, char::len_utf8);
-            let cut = cut.unwrap_or(skip + first);
-            if cut >= word.len() {
-                break; // a single letter: as narrow as it gets
-            }
-            out.push(word[..cut].trim());
-            start += cut;
-        }
-        end = e;
-    }
-    out.push(line[start..].trim());
-    out
+    (block, [left, top])
 }
 
 /// The title's text block in sequence pixels (x, y, w, h), padding and
 /// effects excluded, in a sequence `seq` big: what the monitor outlines and
 /// drags.
 pub fn title_bounds(s: &TitleStyle, seq: (u32, u32)) -> [f32; 4] {
-    layout(s, 1.0, (seq.0 as f32, seq.1 as f32)).block
+    let (b, [x, y]) = layout(s, (seq.0 as f32, seq.1 as f32));
+    [x, y, b.width, b.height]
 }
 
 /// A rectangle of the picture, as pixel bounds clamped to it.
@@ -419,18 +321,20 @@ fn blur(mask: &[f32], w: usize, reg: Region, r: usize) -> Vec<f32> {
 
 /// The title over transparency: box, shadow, outline, then the text.
 fn title(w: u32, h: u32, s: &TitleStyle, scale: f32) -> Vec<u8> {
-    let f = font();
-    let lay = layout(s, scale, (w as f32, h as f32));
+    // Laid out in sequence pixels whatever the scale: a preview breaks its
+    // lines where the export does.
+    let (text, [left, top]) = layout(s, (w as f32 / scale, h as f32 / scale));
+    let size = s.size.max(1.0) * scale;
+    let block = [left * scale, top * scale, text.width * scale, text.height * scale];
     let (wu, hu) = (w as usize, h as usize);
     let px = |v: f32| (v * scale).round().max(0.0) as usize;
-    let bold = if s.bold { lay.size * 0.03 } else { 0.0 };
     let stroke = s.stroke.map_or(0.0, |(_, sw)| sw * scale);
     let (sh_dist, sh_soft) = s.shadow.map_or((0, 0), |(_, d, soft)| (px(d), px(soft)));
     let pad = s.boxed.map_or(0.0, |(_, p)| p * scale);
     // Everything happens within the block, grown by what reaches past it:
     // the work, and the memory, are the text's and not the picture's.
-    let margin = bold + stroke + (sh_dist + 2 * sh_soft) as f32 + pad + lay.size * 0.3 + 2.0;
-    let on = Region::around(lay.block, margin, w, h);
+    let margin = stroke + (sh_dist + 2 * sh_soft) as f32 + pad + size * 0.4 + 2.0;
+    let on = Region::around(block, margin, w, h);
     let (rw, rh) = (on.x1 - on.x0, on.y1 - on.y0);
     let mut bytes = vec![0u8; wu * hu * 4];
     if rw == 0 || rh == 0 {
@@ -439,24 +343,37 @@ fn title(w: u32, h: u32, s: &TitleStyle, scale: f32) -> Vec<u8> {
     let reg = Region { x0: 0, y0: 0, x1: rw, y1: rh };
     let (ox, oy) = (on.x0 as f32, on.y0 as f32);
 
-    // The text's coverage.
-    let mut mask = vec![0f32; rw * rh];
-    for &(ch, pen, baseline) in &lay.glyphs {
-        let (m, cov) = f.rasterize(ch, lay.size);
-        let x0 = (pen + m.xmin as f32).round() as i64 - on.x0 as i64;
-        let y0 = (baseline - m.height as f32 - m.ymin as f32).round() as i64 - on.y0 as i64;
-        for gy in 0..m.height {
-            for gx in 0..m.width {
-                let (x, y) = (x0 + gx as i64, y0 + gy as i64);
-                if x < 0 || y < 0 || x >= rw as i64 || y >= rh as i64 {
+    // The text's coverage, and the glyphs that bring colours of their own
+    // (emoji), premultiplied.
+    let mut fill = vec![0f32; rw * rh];
+    let mut own: Option<Vec<[f32; 4]>> = None;
+    for g in &text.glyphs {
+        // Across, to a fraction of a pixel; down, to a whole one, which keeps
+        // the letters' feet sharp.
+        let (gx, gy) = (block[0] + g.x * scale, (block[1] + g.y * scale).round());
+        let Some(i) = ve_text::rasterize(g.face, g.id, size, gx.rem_euclid(1.0), 0.0) else { continue };
+        let x0 = gx.floor() as i64 + i.left as i64 - on.x0 as i64;
+        let y0 = gy as i64 - i.top as i64 - on.y0 as i64;
+        for y in 0..i.height as usize {
+            for x in 0..i.width as usize {
+                let (px, py) = (x0 + x as i64, y0 + y as i64);
+                if px < 0 || py < 0 || px >= rw as i64 || py >= rh as i64 {
                     continue;
                 }
-                let i = y as usize * rw + x as usize;
-                mask[i] = mask[i].max(cov[gy * m.width + gx] as f32 / 255.0);
+                let (from, to) = (y * i.width as usize + x, py as usize * rw + px as usize);
+                let a = match &i.pixels {
+                    ve_text::Pixels::Mask(m) => m[from] as f32 / 255.0,
+                    ve_text::Pixels::Color(c) => {
+                        let c: [f32; 4] = std::array::from_fn(|k| c[from * 4 + k] as f32 / 255.0);
+                        let d = &mut own.get_or_insert_with(|| vec![[0.0; 4]; rw * rh])[to];
+                        *d = std::array::from_fn(|k| c[k] + d[k] * (1.0 - c[3]));
+                        c[3]
+                    }
+                };
+                fill[to] = fill[to].max(a);
             }
         }
     }
-    let fill = dilate_by(&mask, rw, reg, bold);
     let outline = s.stroke.map(|_| dilate_by(&fill, rw, reg, stroke));
 
     // Composite, premultiplied, in display-encoded values.
@@ -470,7 +387,7 @@ fn title(w: u32, h: u32, s: &TitleStyle, scale: f32) -> Vec<u8> {
         dst[3] = a + dst[3] * (1.0 - a);
     };
     if let Some((c, _)) = s.boxed {
-        let b = [lay.block[0] - pad - ox, lay.block[1] - pad - oy, lay.block[2] + 2.0 * pad, lay.block[3] + 2.0 * pad];
+        let b = [block[0] - pad - ox, block[1] - pad - oy, block[2] + 2.0 * pad, block[3] + 2.0 * pad];
         let r = Region::around(b, 0.0, rw as u32, rh as u32);
         for y in r.y0..r.y1 {
             for x in r.x0..r.x1 {
@@ -505,7 +422,19 @@ fn title(w: u32, h: u32, s: &TitleStyle, scale: f32) -> Vec<u8> {
     if let (Some((c, _)), Some(o)) = (s.stroke, &outline) {
         lay_on(o, c);
     }
-    lay_on(&fill, s.color);
+    match &own {
+        None => lay_on(&fill, s.color),
+        Some(own) => {
+            // The letters around the emoji, then the emoji, as opaque as the
+            // text is.
+            let letters: Vec<f32> = fill.iter().zip(own).map(|(a, c)| (a - c[3]).max(0.0)).collect();
+            lay_on(&letters, s.color);
+            let k = s.color[3].clamp(0.0, 1.0);
+            for (px, c) in out.iter_mut().zip(own) {
+                *px = std::array::from_fn(|i| c[i] * k + px[i] * (1.0 - c[3] * k));
+            }
+        }
+    }
     // Straight alpha, as the picture is uploaded.
     for (y, row) in out.chunks_exact(rw).enumerate() {
         let at = ((on.y0 + y) * wu + on.x0) * 4;
@@ -617,26 +546,5 @@ mod tests {
         }
         assert_eq!(alpha(&plain, cx + 8, cy + 8), 0);
         assert!(alpha(&shadowed, cx + 8, cy + 8) > 60, "a shadow down-right");
-    }
-
-    #[test]
-    fn long_lines_break_evenly_between_words() {
-        // A letter is one wide.
-        let w = |s: &str| s.chars().count() as f32;
-        assert_eq!(wrap("one two three four", 40.0, &w), ["one two three four"]);
-        // Not "aaaa bbbb cccc" / "dddd".
-        assert_eq!(wrap("aaaa bbbb cccc dddd", 15.0, &w), ["aaaa bbbb", "cccc dddd"]);
-        // A word too long for a line is cut; the rest stays whole.
-        let cut = wrap("ab abcdefghijkl cd", 5.0, &w);
-        assert!(cut.iter().all(|l| w(l) <= 5.0), "{cut:?}");
-        assert_eq!(cut.concat().replace(' ', ""), "ababcdefghijklcd");
-        assert_eq!(wrap("你好世界", 1.0, &w), ["你", "好", "世", "界"]);
-        assert_eq!(wrap("你好", 0.1, &w).concat(), "你好", "narrower than a letter: still ends");
-    }
-
-    #[test]
-    fn letters_the_font_lacks_are_known() {
-        assert!(missing_letters("Čau, привет, γειά — “ok” ♪\u{200e}\u{feff}").iter().all(|c| *c == '♪'));
-        assert_eq!(missing_letters("ok 你好你"), ['你', '好']);
     }
 }

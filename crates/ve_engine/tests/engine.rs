@@ -579,11 +579,12 @@ fn captions_import_save_and_export() {
     assert!(e.snapshot().active().unwrap().tracks.iter().all(|t| t.kind != TrackKind::Caption));
     std::fs::write(dir.join("bad.srt"), "nothing here").unwrap();
     assert_eq!(e.import_any(dir.join("bad.srt").to_str().unwrap()).unwrap_err().to_string(), "no captions found in it");
-    // A letter the picture cannot show is worth a warning.
-    std::fs::write(dir.join("zh.srt"), "1\n00:00:01,000 --> 00:00:02,000\n你好\n").unwrap();
+    // A letter the picture cannot show is worth a warning. (U+0378 is not
+    // assigned: no font has it.)
+    std::fs::write(dir.join("zh.srt"), "1\n00:00:01,000 --> 00:00:02,000\nA\u{378}\n").unwrap();
     e.drain_events();
     e.import_any(dir.join("zh.srt").to_str().unwrap()).unwrap();
-    assert!(e.drain_events().iter().any(|e| matches!(e, Event::Error(m) if m.contains('你'))));
+    assert!(e.drain_events().iter().any(|e| matches!(e, Event::Error(m) if m.contains('\u{378}'))));
 }
 
 #[test]
@@ -602,4 +603,23 @@ fn nesting_leaves_captions_behind() {
     let after = e.snapshot();
     assert!(after.active().unwrap().track(track).unwrap().1.clips.iter().any(|c| c.id == caption), "still captions this film");
     assert!(edit::nest(&snap, seq, &[caption], "Nest", make).is_err(), "nothing else to nest");
+}
+
+/// A font the user adds is kept, and is there the next time.
+#[test]
+fn added_fonts_are_kept() {
+    let dir = tmp("fonts");
+    let font = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../third_party/libgui/assets/Inter.ttf");
+    std::fs::copy(font, dir.join("Mine.TTF")).unwrap();
+    std::fs::write(dir.join("Bad.otf"), "no font").unwrap();
+    let mut e = engine(&dir);
+    e.drain_events();
+    e.import_any(dir.join("Mine.TTF").to_str().unwrap()).unwrap();
+    assert!(e.drain_events().iter().any(|e| matches!(e, Event::Note(n) if n.starts_with("Font added: Inter"))));
+    assert!(e.snapshot().assets.is_empty(), "no clip in the bin");
+    assert!(e.import_any(dir.join("Bad.otf").to_str().unwrap()).unwrap_err().to_string().contains("Bad.otf is not a font"));
+    let before = text::generation();
+    let kept = engine(&dir);
+    assert!(text::generation() > before, "read again at the next start");
+    drop(kept);
 }

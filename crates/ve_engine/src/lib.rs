@@ -36,6 +36,8 @@ pub use ve_ports::{AudioPlugins, AudioProcessor};
 pub use project_file::{ProjectFileError, FILE_FORMAT};
 pub use ve_command::{Command, CommandError, Edge, MarksOwner, TrackState};
 pub use ve_model::Snapshot;
+/// Fonts and text layout: what titles are drawn with.
+pub use ve_text as text;
 pub use ve_plugin_host::Registry as PluginRegistry;
 /// How plugins describe themselves, for frontends that build UI from it.
 pub use ve_plugin_host::{EffectInfo, EffectKind, Implementation, ParamInfo, ParamKind};
@@ -116,6 +118,12 @@ pub struct Engine {
     events: Vec<Event>,
 }
 
+/// Where fonts the user added are kept, in the app's data.
+const FONTS: &str = "Fonts";
+/// No font file is this long (the largest, all of Chinese in nine weights,
+/// are under 200 MB).
+const MAX_FONT: u64 = 256 << 20;
+
 /// The sample rate the engine mixes at.
 pub const MIX_RATE: u32 = 48_000;
 
@@ -159,6 +167,7 @@ impl Engine {
             events: Vec::new(),
         };
         e.load_plugins();
+        e.load_added_fonts();
         e
     }
 
@@ -439,16 +448,48 @@ impl Engine {
         }
         self.events.push(Event::Note(note));
         // Say so now, not when an export comes back with boxes for letters.
-        let missing = ve_render::generate::missing_letters(&cues.iter().map(|c| c.text.as_str()).collect::<Vec<_>>().join(" "));
+        let missing = ve_text::missing(&cues.iter().map(|c| c.text.as_str()).collect::<Vec<_>>().join(" "));
         if !missing.is_empty() {
             let some: String = missing.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(" ");
-            self.events.push(Event::Error(format!("The built-in font has no {some} in it: such captions show as boxes in the picture. Exported as a caption file they are fine.")));
+            self.events.push(Event::Error(format!("No font on this device has {some} in it: such captions show as boxes in the picture. Exported as a caption file they are fine.")));
         }
         Ok(track)
     }
 
-    /// Import a file by what it is: captions, or media for the bin.
+    /// Add a font file the user picked to the fonts titles can use, now and
+    /// from now on (a copy is kept in the app's data).
+    pub fn add_font(&mut self, picked: &str) -> Result<Vec<String>, EngineError> {
+        use std::io::Read;
+        let storage = &self.platform.storage;
+        let file = storage.make_ref(picked)?;
+        let name = storage.display_name(&file);
+        let mut bytes = Vec::new();
+        storage.open_read(&file)?.take(MAX_FONT).read_to_end(&mut bytes).map_err(StorageError::from)?;
+        let families = ve_text::add_font(bytes.clone()).ok_or_else(|| MediaError::Unsupported(format!("{name} is not a font this app can read")))?;
+        let keep = storage.location(ve_ports::Location::AppData, &format!("{FONTS}/{name}"))?;
+        storage.write_atomic(&keep, &bytes)?;
+        self.events.push(Event::Note(format!("Font added: {}.", families.join(", "))));
+        Ok(families)
+    }
+
+    /// The fonts added before, back again.
+    fn load_added_fonts(&mut self) {
+        use std::io::Read;
+        let storage = self.platform.storage.clone();
+        for f in storage.list(ve_ports::Location::AppData, FONTS).unwrap_or_default() {
+            let mut bytes = Vec::new();
+            if storage.open_read(&f.file).is_ok_and(|r| r.take(MAX_FONT).read_to_end(&mut bytes).is_ok()) {
+                let _ = ve_text::add_font(bytes);
+            }
+        }
+    }
+
+    /// Import a file by what it is: captions, a font, or media for the bin.
     pub fn import_any(&mut self, picked: &str) -> Result<(), EngineError> {
+        let ext = picked.rsplit_once('.').map(|(_, e)| e.to_lowercase()).unwrap_or_default();
+        if ["ttf", "otf", "ttc", "otc"].contains(&ext.as_str()) {
+            return self.add_font(picked).map(drop);
+        }
         match CaptionFormat::of_file(picked) {
             Some(_) => self.import_captions(picked).map(drop),
             None => self.import(picked).map(drop),

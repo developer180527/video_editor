@@ -240,6 +240,9 @@ pub fn all() -> Vec<EffectInfo> {
         generator(BARS, "Bars", vec![]),
         generator(TITLE, "Title", vec![
             ParamInfo { animatable: false, ..p("text", "Text", Text("Title".into()), 0.0, 0.0, [0.0; 4]) },
+            ParamInfo { animatable: false, ..p("font", "Font", Text("Inter".into()), 0.0, 0.0, [0.0; 4]) },
+            p("weight", "Weight", Float, 100.0, 900.0, [400.0, 0.0, 0.0, 0.0]),
+            ParamInfo { animatable: false, ..p("italic", "Italic", Bool, 0.0, 1.0, [0.0; 4]) },
             p("size", "Size", Float, 1.0, 1000.0, [96.0, 0.0, 0.0, 0.0]),
             p("color", "Color", Color, 0.0, 1.0, [1.0; 4]),
             p("position", "Position", Vec2, -inf, inf, [960.0, 540.0, 0.0, 0.0]),

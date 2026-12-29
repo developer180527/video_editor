@@ -7,11 +7,13 @@
 use std::sync::Arc;
 
 use libgui::*;
+use ve_engine::text::Look;
 use ve_engine::{caption_edit, CaptionFormat, Command};
 use ve_model::*;
 use ve_time::Time;
 
 use crate::features::Dialog;
+use crate::font_picker::{font_row, Font};
 use crate::graphics::line;
 use crate::theme::REEL;
 use crate::{EditorUi, HostRequest, Tab};
@@ -393,7 +395,7 @@ fn presets() -> [(&'static str, CaptionStyle); 4] {
         ("Box", CaptionStyle::default()),
         ("Outline", CaptionStyle { outline: Some([0.0, 0.0, 0.0, 1.0]), ..plain.clone() }),
         ("Film Yellow", CaptionStyle { color: [1.0, 0.87, 0.2, 1.0], shadow: true, ..plain.clone() }),
-        ("Big & Bold", CaptionStyle { size: 88.0, bold: true, width: 70.0, outline: Some([0.0, 0.0, 0.0, 1.0]), ..plain }),
+        ("Big & Bold", CaptionStyle { size: 88.0, weight: 800, width: 70.0, outline: Some([0.0, 0.0, 0.0, 1.0]), ..plain }),
     ]
 }
 
@@ -407,7 +409,7 @@ fn style_tab(ui: &mut Ui, app: &mut EditorUi, seq: &Sequence, track: &Track) {
         line(ui, "Start from", |ui| {
             for (name, p) in presets() {
                 if ui.button(name).clicked {
-                    *s = CaptionStyle { place: s.place, margin: s.margin, align: s.align, ..p };
+                    *s = CaptionStyle { place: s.place, margin: s.margin, align: s.align, font: s.font.clone(), ..p };
                 }
             }
         });
@@ -424,7 +426,11 @@ fn style_tab(ui: &mut Ui, app: &mut EditorUi, seq: &Sequence, track: &Track) {
         line(ui, "Size", |ui| drag(ui, app, "size", &mut s.size, 10.0..=300.0));
         line(ui, "Line width (%)", |ui| drag(ui, app, "width", &mut s.width, 20.0..=100.0));
         line(ui, "Font", |ui| {
-            ui.checkbox("Bold", &mut s.bold);
+            let weight = s.weight.max(if s.bold { 700 } else { 0 });
+            let now = Font { family: s.font.clone(), look: Look { weight, italic: s.italic } };
+            if let Some(f) = font_row(ui, app, &track.id.to_string(), &now) {
+                (s.font, s.weight, s.italic, s.bold) = (f.family, f.look.weight, f.look.italic, false);
+            }
         });
         line(ui, "Color", |ui| {
             if let Some(g) = swatch(ui, app, "caption-color", &mut s.color) {

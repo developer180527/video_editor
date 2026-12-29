@@ -76,6 +76,8 @@ pub struct Gpu {
 pub enum FileDialog {
     /// Pick media files to import.
     OpenMedia,
+    /// Pick font files to add.
+    OpenFonts,
     OpenProject,
     SaveProject { default_name: String },
     /// Where to write an export; `extension` without the dot.
@@ -283,6 +285,9 @@ pub trait ShellApp {
     }
 }
 
+/// Makes what draws the interface's text from its font file.
+pub type MakeRasterizer = fn(&[u8]) -> Box<dyn libgui::FontRasterizer>;
+
 pub struct ShellConfig {
     pub title: String,
     /// Initial window size in logical px (ignored on iPadOS: full screen).
@@ -292,6 +297,8 @@ pub struct ShellConfig {
     pub maximized: bool,
     pub theme: Theme,
     pub font: &'static [u8],
+    /// What draws text, made from `font`; libgui's own when `None`.
+    pub rasterizer: Option<MakeRasterizer>,
     /// The windows' icon, a PNG (Windows and Linux: title bar, taskbar,
     /// switcher). macOS and iPadOS take the bundle's icon instead.
     pub icon_png: Option<&'static [u8]>,
@@ -306,6 +313,7 @@ impl Default for ShellConfig {
             maximized: false,
             theme: Theme::dark(),
             font: DEFAULT_FONT,
+            rasterizer: None,
             icon_png: None,
         }
     }
@@ -549,7 +557,10 @@ impl<A: ShellApp> Shell<A> {
         // Every window has its own `Ui`; secondary ones share the main one's fonts.
         let mut ui = match self.wins.values().find(|w| w.dock_id == SurfaceId::MAIN) {
             Some(m) => Ui::sharing_fonts(self.cfg.theme.clone(), &m.ui),
-            None => Ui::new(self.cfg.theme.clone(), self.cfg.font).expect("font"),
+            None => match self.cfg.rasterizer {
+                Some(make) => Ui::with_rasterizer(self.cfg.theme.clone(), make(self.cfg.font)),
+                None => Ui::new(self.cfg.theme.clone(), self.cfg.font).expect("font"),
+            },
         };
         ui.theme = self.cfg.theme.clone();
         libgui_keymap::Keymap::<u8>::for_current_platform().install(&mut ui);
@@ -906,6 +917,9 @@ impl<A: ShellApp> Shell<A> {
             let paths: Vec<PathBuf> = match &d {
                 FileDialog::OpenMedia => {
                     rfd::FileDialog::new().set_title("Import Media").add_filter("Media", &media).pick_files().unwrap_or_default()
+                }
+                FileDialog::OpenFonts => {
+                    rfd::FileDialog::new().set_title("Add Fonts").add_filter("Fonts", &["ttf", "otf", "ttc", "otc"]).pick_files().unwrap_or_default()
                 }
                 FileDialog::OpenProject => rfd::FileDialog::new()
                     .set_title("Open Project")

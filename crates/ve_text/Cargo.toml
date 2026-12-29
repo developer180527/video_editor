@@ -1,0 +1,12 @@
+[package]
+name = "ve_text"
+description = "Text in any script: the fonts there are, shaping, line breaking, fallback, and glyphs as pixels."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+parley = { workspace = true, features = ["complex-scripts"] }
+fontique.workspace = true
+swash.workspace = true

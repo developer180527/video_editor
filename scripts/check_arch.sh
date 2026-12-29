@@ -10,7 +10,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 fail=0
-core=(ve_time ve_model ve_command ve_ports ve_render ve_playback ve_plugin_abi ve_plugin_host ve_engine)
+core=(ve_time ve_text ve_model ve_command ve_ports ve_render ve_playback ve_plugin_abi ve_plugin_host ve_engine)
 
 deps() { # direct normal dependencies of a crate
   cargo metadata --format-version 1 --no-deps 2>/dev/null |

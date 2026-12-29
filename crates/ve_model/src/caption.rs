@@ -20,6 +20,12 @@ pub struct CaptionSettings {
 pub struct CaptionStyle {
     /// Text size in pixels, for a picture whose shorter side is 1080.
     pub size: f32,
+    /// The font: a family's name (empty: the built-in one), its weight
+    /// (100–900) and slant.
+    pub font: String,
+    pub weight: u16,
+    pub italic: bool,
+    /// At least bold, whatever the weight says (from before weights).
     pub bold: bool,
     /// Display-encoded RGBA, as every colour parameter is stored.
     pub color: [f32; 4],
@@ -40,6 +46,9 @@ impl Default for CaptionStyle {
     fn default() -> Self {
         CaptionStyle {
             size: 50.0,
+            font: String::new(),
+            weight: 400,
+            italic: false,
             bold: false,
             color: [1.0; 4],
             place: CaptionPlace::Bottom,

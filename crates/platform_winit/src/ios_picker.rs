@@ -29,7 +29,8 @@ fn finish(paths: Vec<PathBuf>) {
         // Projects beside the app's own (a later Save goes to the same
         // file); media in a folder of its own.
         let dir = if matches!(d, FileDialog::OpenProject) { docs } else { docs.join("Media") };
-        let paths = paths.iter().map(|p| crate::inbox::keep(p, &dir)).collect();
+        // (Fonts are copied into the app's data by the engine.)
+        let paths = if d == FileDialog::OpenFonts { paths } else { paths.iter().map(|p| crate::inbox::keep(p, &dir)).collect() };
         let _ = proxy.send_event(UserEvent::Picked(d, paths));
     }
 }
@@ -116,6 +117,7 @@ pub fn present(window: &Window, d: FileDialog, proxy: EventLoopProxy<UserEvent>)
             let known = ["public.movie", "public.audio", "public.image"].map(String::from);
             known.into_iter().chain(["srt", "vtt"].into_iter().flat_map(types_of)).collect()
         }
+        FileDialog::OpenFonts => vec!["public.font".into()],
         _ => vec!["public.data".into()],
     };
     let Ok(handle) = window.window_handle() else { return };
@@ -134,7 +136,7 @@ pub fn present(window: &Window, d: FileDialog, proxy: EventLoopProxy<UserEvent>)
         let picker: *mut AnyObject = msg_send![class!(UIDocumentPickerViewController), alloc];
         // UIDocumentPickerModeImport = 0: iOS copies the files into our sandbox.
         let picker: *mut AnyObject = msg_send![picker, initWithDocumentTypes: arr, inMode: 0usize];
-        let _: () = msg_send![picker, setAllowsMultipleSelection: Bool::new(matches!(d, FileDialog::OpenMedia))];
+        let _: () = msg_send![picker, setAllowsMultipleSelection: Bool::new(matches!(d, FileDialog::OpenMedia | FileDialog::OpenFonts))];
         // The delegate lives for the app's lifetime: one per picker shown is a few bytes.
         let delegate: *mut AnyObject = msg_send![delegate_class(), new];
         let _: () = msg_send![picker, setDelegate: delegate];
