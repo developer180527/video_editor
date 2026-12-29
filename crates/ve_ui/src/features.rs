@@ -26,6 +26,9 @@ pub enum Dialog {
     Nest { name: String },
     /// Which source channels an audio clip plays.
     Channels { clip: ClipId, picked: Vec<bool> },
+    /// Unsaved work from earlier sessions. `delete`: the one whose Delete
+    /// was pressed, to be confirmed.
+    Recover { delete: Option<usize> },
 }
 
 /// Marker colours as they are drawn.
@@ -429,11 +432,79 @@ impl EditorUi {
 
     // ---- dialogs -----------------------------------------------------------
 
+    /// Offer back what sessions that ended without saving left behind.
+    fn recover_dialog(&mut self, ui: &mut Ui, delete: Option<usize>) {
+        enum Act {
+            Restore(usize),
+            Ask(usize),
+            Delete(usize),
+        }
+        let found = self.engine.recoverable();
+        let small = ui.theme.metrics.font_size_small;
+        let faint = ui.theme.palette.text_muted;
+        let opts = ModalOptions { width: 460.0, ..Default::default() };
+        let r = ui.modal("recover", "Restore Unsaved Changes?", &opts, |ui| {
+            ui.label_muted("The editor closed before these were saved.");
+            ui.space(6.0);
+            let mut act = None;
+            // The newest few; the rest are offered again next time.
+            for (i, (name, has_file, saved)) in found.iter().enumerate().take(6) {
+                let row = Layout::row().width(Size::Grow(1.0)).height(Size::Fit).gap(8.0).align(Align::Start, Align::Center);
+                let id = ui.make_id(("recover-row", i));
+                ui.container_id(id, row, Frame::none(), |ui| {
+                    ui.container(Layout::column().width(Size::Grow(1.0)).height(Size::Fit).gap(2.0), Frame { clip: true, ..Frame::none() }, |ui| {
+                        ui.label(name);
+                        let when = saved.map(ago).unwrap_or_default();
+                        ui.text_with(&if *has_file { when } else { format!("{when} · never saved") }, small, faint);
+                    });
+                    if delete == Some(i) {
+                        if ui.button_keyed(("recover-really", i), "Delete for Good").clicked {
+                            act = Some(Act::Delete(i));
+                        }
+                    } else if ui.button_keyed(("recover-delete", i), "Delete").clicked {
+                        act = Some(Act::Ask(i));
+                    }
+                    if ui.button_keyed(("recover-restore", i), "Restore").clicked {
+                        act = Some(Act::Restore(i));
+                    }
+                });
+            }
+            if found.len() > 6 {
+                ui.label_muted(&format!("And {} more.", found.len() - 6));
+            }
+            ui.space(8.0);
+            let later = ui.row(|ui| {
+                ui.flex();
+                ui.button("Not Now").clicked
+            });
+            (act, later)
+        });
+        let (act, later) = r.inner;
+        match act {
+            Some(Act::Restore(i)) => {
+                self.engine.recover(i);
+                self.engine.keep_recoverable();
+                self.view.dialog = None;
+            }
+            Some(Act::Ask(i)) => self.view.dialog = Some(Dialog::Recover { delete: Some(i) }),
+            Some(Act::Delete(i)) => {
+                self.engine.discard_recoverable(i);
+                self.view.dialog = (found.len() > 1).then_some(Dialog::Recover { delete: None });
+            }
+            None if later || r.cancelled => {
+                self.engine.keep_recoverable();
+                self.view.dialog = None;
+            }
+            None => {}
+        }
+    }
+
     /// The open dialog, if any.
     pub(crate) fn dialogs(&mut self, ui: &mut Ui) {
         let Some(dialog) = self.view.dialog.clone() else { return };
         let opts = ModalOptions { width: 380.0, ..Default::default() };
         match dialog {
+            Dialog::Recover { delete } => self.recover_dialog(ui, delete),
             Dialog::Speed { clip, mut percent, mut reverse, mut ripple } => {
                 let dur = self.snap().find_clip(clip).map(|(_, _, c)| c.source_range.duration);
                 let r = ui.modal("speed", "Clip Speed / Duration", &opts, |ui| {
@@ -525,6 +596,18 @@ impl EditorUi {
                 }
             }
         }
+    }
+}
+
+/// How long ago `t` was, in words.
+fn ago(t: std::time::SystemTime) -> String {
+    let s = t.elapsed().map_or(0, |d| d.as_secs());
+    let n = |n: u64, unit: &str| format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" });
+    match s {
+        0..60 => "just now".into(),
+        60..3600 => n(s / 60, "minute"),
+        3600..86_400 => n(s / 3600, "hour"),
+        _ => n(s / 86_400, "day"),
     }
 }
 

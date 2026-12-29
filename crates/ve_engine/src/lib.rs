@@ -21,6 +21,7 @@ mod project_file;
 mod jobs;
 mod proxy;
 mod record;
+mod recovery;
 mod viewer;
 
 pub use client::{EngineClient, Published, RecordingStatus, Waker};
@@ -42,6 +43,7 @@ pub use viewer::{SourceView, Viewer};
 pub use export::{ExportPreset, ExportState};
 pub use jobs::{JobContext, JobId, JobInfo, JobKind, JobState, Jobs};
 pub use proxy::proxy_size;
+pub use recovery::Recoverable;
 pub use ve_media::{Levels, Loudness, Meters, Stills, Thumb, PEAKS_PER_SECOND};
 
 use std::sync::Arc;
@@ -98,6 +100,12 @@ pub struct Engine {
     session: SequenceId,
     /// The snapshot last autosaved, to skip unchanged ones.
     autosaved: Option<Snapshot>,
+    /// This session's autosave file, once there is one.
+    autosave_file: Option<MediaRef>,
+    /// Marks that file as a running editor's (see [`recovery`]).
+    session_lock: Option<recovery::SessionLock>,
+    /// Whether unsaved work is kept for the next start (the app; not tools).
+    recovery: bool,
     events: Vec<Event>,
 }
 
@@ -138,6 +146,9 @@ impl Engine {
             file: None,
             session: SequenceId::new(),
             autosaved: None,
+            autosave_file: None,
+            session_lock: None,
+            recovery: false,
             events: Vec::new(),
         };
         e.load_plugins();
@@ -221,6 +232,10 @@ impl Engine {
     }
 
     fn replace_project(&mut self, p: Project, file: Option<MediaRef>) {
+        // Unsaved work in the project being closed is kept, to be offered
+        // at the next start.
+        self.keep_unsaved();
+        self.end_session();
         self.project = Arc::new(p);
         self.history = History::default();
         self.history.mark_saved();
@@ -441,8 +456,8 @@ impl Engine {
         self.platform.storage.write_atomic(&to, &bytes)?;
         self.history.mark_saved();
         // Saved for real: this session's autosave is no longer needed.
-        if let Ok(a) = self.autosave_ref() {
-            let _ = self.platform.storage.remove(&a);
+        if let Some(a) = self.autosave_file.take() {
+            let _ = recovery::remove(&*self.platform.storage, &a);
         }
         self.autosaved = Some(self.project.clone());
         self.file = Some(to);
@@ -451,8 +466,11 @@ impl Engine {
 
     /// Where this session autosaves: `Autosave/<name>.<session>.veproj` in
     /// the app's data folder. A file left there is unsaved work from a
-    /// session that ended without saving; it opens like any project.
+    /// session that ended without saving; [`Engine::recoverable`] finds it.
     pub fn autosave_ref(&self) -> Result<MediaRef, StorageError> {
+        if let Some(a) = &self.autosave_file {
+            return Ok(a.clone());
+        }
         let storage = &self.platform.storage;
         let name = match &self.file {
             Some(f) => storage.display_name(f).trim_end_matches(".veproj").to_string(),
@@ -475,9 +493,66 @@ impl Engine {
         }
         let mut bytes = Vec::new();
         project_file::write(&self.project, &mut bytes)?;
-        self.platform.storage.write_atomic(&self.autosave_ref()?, &bytes)?;
+        let storage = &*self.platform.storage;
+        let to = self.autosave_ref()?;
+        if self.autosave_file.is_none() {
+            // Claimed and described before it exists: found later, it is
+            // whole, and never offered by another editor meanwhile.
+            if self.session_lock.is_none() {
+                self.session_lock = recovery::lock(storage, self.session);
+            }
+            recovery::describe(storage, &to, &self.project.name, self.file.as_ref())?;
+        }
+        storage.write_atomic(&to, &bytes)?;
+        self.autosave_file = Some(to);
         self.autosaved = Some(self.project.clone());
         Ok(true)
+    }
+
+    /// Keep unsaved work for the next start: autosave as time goes by, when
+    /// the app goes to the background and when it ends. For the app; tools
+    /// leave nothing behind.
+    pub fn enable_recovery(&mut self) {
+        self.recovery = true;
+    }
+
+    /// Autosave now, if recovery is on and there is anything to.
+    fn keep_unsaved(&mut self) {
+        if self.recovery {
+            if let Err(e) = self.autosave() {
+                self.events.push(Event::Error(format!("Autosave failed: {e}")));
+            }
+        }
+    }
+
+    /// Let go of this session's autosave (what is unsaved stays on disk).
+    fn end_session(&mut self) {
+        self.autosave_file = None;
+        recovery::unlock(&*self.platform.storage, self.session, self.session_lock.take());
+    }
+
+    /// Unsaved work from sessions that ended without saving, newest first.
+    pub fn recoverable(&self) -> Vec<Recoverable> {
+        recovery::find(&*self.platform.storage)
+    }
+
+    /// Open recovered work: unsaved changes to the file it belongs to. It
+    /// carries on as the session it was, so its autosave stays until saved.
+    pub fn recover(&mut self, r: Recoverable) -> Result<(), EngineError> {
+        let p = project_file::read(&mut self.platform.storage.open_read(&r.autosave)?)?;
+        self.replace_project(p, r.file);
+        self.history.mark_unsaved();
+        self.session = r.session;
+        self.session_lock = Some(r.lock);
+        self.autosave_file = Some(r.autosave);
+        Ok(())
+    }
+
+    /// Delete recovered work for good.
+    pub fn discard(&mut self, r: Recoverable) -> Result<(), EngineError> {
+        recovery::remove(&*self.platform.storage, &r.autosave)?;
+        recovery::unlock(&*self.platform.storage, r.session, Some(r.lock));
+        Ok(())
     }
 
     pub fn open(&mut self, from: MediaRef) -> Result<(), EngineError> {

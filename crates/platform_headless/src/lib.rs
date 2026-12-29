@@ -109,6 +109,35 @@ impl Storage for FileStorage {
         Ok(MediaRef(format!("{SCHEME}{}", dir.join(name).display())))
     }
 
+    fn list(&self, loc: Location, folder: &str) -> Result<Vec<Listed>, StorageError> {
+        let dir = Self::path_of(&self.location(loc, folder)?)?;
+        let entries = match std::fs::read_dir(&dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            r => r?,
+        };
+        Ok(entries
+            .flatten()
+            .filter_map(|e| {
+                let m = e.metadata().ok().filter(|m| m.is_file())?;
+                Some(Listed { file: MediaRef(format!("{SCHEME}{}", e.path().display())), modified: m.modified().ok() })
+            })
+            .collect())
+    }
+
+    /// The OS's own file lock: gone with the process, even if it crashed.
+    fn lock(&self, r: &MediaRef) -> Result<Option<Box<dyn std::any::Any + Send>>, StorageError> {
+        let p = Self::path_of(r)?;
+        if let Some(dir) = p.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let f = File::options().create(true).truncate(false).write(true).open(p)?;
+        match f.try_lock() {
+            Ok(()) => Ok(Some(Box::new(f))),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+        }
+    }
+
     fn display_name(&self, r: &MediaRef) -> String {
         Self::path_of(r)
             .ok()

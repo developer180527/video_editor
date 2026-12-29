@@ -40,9 +40,21 @@ pub enum Thermal {
     Critical,
 }
 
-/// Keeps the app running while it is held (an export when the user switches
-/// apps). Dropping it ends the request.
+/// Holds what was asked of the OS; dropping it ends the request.
 pub trait BackgroundTask: Send {}
+impl<T: Send> BackgroundTask for T {}
+
+/// Long work the user started (exports) that the OS lets run on, GPU and
+/// all, while the app is in the background, showing its progress. Dropping
+/// it tells the OS the work is over.
+pub trait LongTask: Send + Sync {
+    /// 0–1. The OS may end a task that never moves.
+    fn progress(&self, fraction: f32);
+}
+
+/// Told `true` when the OS lets a [`LongTask`] run, and `false` when it no
+/// longer does: the work must have left the GPU when that call returns.
+pub type LongTaskState = std::sync::Arc<dyn Fn(bool) + Send + Sync>;
 
 pub trait System: Send + Sync {
     fn capabilities(&self) -> Capabilities;
@@ -52,9 +64,20 @@ pub trait System: Send + Sync {
     fn thermal(&self) -> Thermal {
         Thermal::Nominal
     }
-    /// Ask to keep running in the background. `None`: the platform does not
-    /// suspend, or refused.
+    /// Ask for a little time (seconds) to finish something after the app
+    /// leaves the screen. `None`: the platform does not suspend, or refused.
     fn begin_background_task(&self, _reason: &str) -> Option<Box<dyn BackgroundTask>> {
+        None
+    }
+    /// Ask to run long work on in the background. Only while the app is in
+    /// front. `None`: not needed (the platform never suspends) or not to be
+    /// had; `state` is then never called.
+    fn begin_long_task(&self, _title: &str, _detail: &str, _state: LongTaskState) -> Option<Box<dyn LongTask>> {
+        None
+    }
+    /// Keep the machine from falling asleep on its own while it works
+    /// unattended. `None`: this platform cannot, or need not.
+    fn keep_awake(&self, _reason: &str) -> Option<Box<dyn BackgroundTask>> {
         None
     }
     /// Monotonic time since an arbitrary start. Not the playback clock: that

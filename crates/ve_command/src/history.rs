@@ -85,6 +85,11 @@ impl History {
         self.saved_at = Some(self.undo.len());
     }
 
+    /// The project as it is has never been saved (recovered work).
+    pub fn mark_unsaved(&mut self) {
+        self.saved_at = None;
+    }
+
     pub fn is_dirty(&self) -> bool {
         self.saved_at != Some(self.undo.len())
     }

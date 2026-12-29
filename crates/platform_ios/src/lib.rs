@@ -25,6 +25,8 @@ use ve_ports::*;
 
 #[cfg(target_os = "ios")]
 mod audio_session;
+#[cfg(target_os = "ios")]
+mod background;
 mod files;
 #[cfg(target_os = "ios")]
 mod memory;
@@ -51,6 +53,21 @@ impl System for IosSystem {
 
     fn monotonic(&self) -> Duration {
         self.start.elapsed()
+    }
+
+    #[cfg(target_os = "ios")]
+    fn begin_background_task(&self, reason: &str) -> Option<Box<dyn BackgroundTask>> {
+        background::begin(reason)
+    }
+
+    #[cfg(target_os = "ios")]
+    fn begin_long_task(&self, title: &str, detail: &str, state: LongTaskState) -> Option<Box<dyn LongTask>> {
+        background::begin_long(title, detail, state)
+    }
+
+    #[cfg(target_os = "ios")]
+    fn keep_awake(&self, _reason: &str) -> Option<Box<dyn BackgroundTask>> {
+        background::keep_awake()
     }
 
     /// Critical for 10 s after the OS warns, then Warning for a minute.

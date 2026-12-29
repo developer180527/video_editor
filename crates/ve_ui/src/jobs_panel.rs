@@ -74,6 +74,12 @@ pub(crate) fn panel(ui: &mut Ui, app: &mut EditorUi) {
         return;
     }
 
+    if running > 0 && app.st.capabilities.suspends_in_background && app.engine.jobs().stops_in_background() {
+        ui.container(Layout::row().width(Size::Grow(1.0)).padding(Insets::xy(8.0, 2.0)), Frame::none(), |ui| {
+            ui.text_with("Pauses while you use another app, and carries on when you come back.", t.metrics.font_size_small, t.palette.text_muted);
+        });
+    }
+
     let opts = ScrollOptions { gap: 4.0, ..ScrollOptions::new(Size::Grow(1.0)) };
     ui.scroll_area_with("jobs-list", opts, |ui| {
         for j in &jobs {

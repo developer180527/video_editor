@@ -166,6 +166,12 @@ pub struct EncoderSettings {
 pub trait Encoder: Send {
     fn push_video(&mut self, frame: VideoFrame) -> Result<(), MediaError>;
     fn push_audio(&mut self, block: AudioBlock) -> Result<(), MediaError>;
+    /// The app may be suspended now: write out every frame given so far and
+    /// let go of the hardware, which the OS takes away meanwhile. The next
+    /// frame carries on as if nothing had happened.
+    fn suspend(&mut self) -> Result<(), MediaError> {
+        Ok(())
+    }
     fn finish(self: Box<Self>) -> Result<(), MediaError>;
 }
 

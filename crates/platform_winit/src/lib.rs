@@ -264,6 +264,15 @@ pub trait ShellApp {
     /// where the OS takes away decoder sessions and refuses GPU work:
     /// anything made of either is to be made again.
     fn foregrounded(&mut self) {}
+    /// Another app is being used (iPadOS). This one may still be on screen
+    /// and running, or on its way to the background; it can be ended from
+    /// here without another word.
+    fn deactivated(&mut self) {}
+    /// The app has just left the screen (iPadOS), and may be suspended, or
+    /// ended without another word, once this returns. No GPU work after it.
+    fn backgrounded(&mut self) {}
+    /// The app is ending; the process may not outlive this call by much.
+    fn ending(&mut self) {}
     /// A system menu item without a shortcut was chosen.
     fn menu_action(&mut self, _id: u32) {}
     /// The user answered a [`FileDialog`]; empty when cancelled.
@@ -1015,7 +1024,9 @@ impl<A: ShellApp> ApplicationHandler<UserEvent> for Shell<A> {
         if IOS {
             if let WindowEvent::Occluded(away) = event {
                 w.away = away;
-                if !away {
+                if away {
+                    self.app.backgrounded();
+                } else {
                     w.damage = Default::default();
                     if let Some(c) = &mut w.canvas {
                         c.forget();
@@ -1078,6 +1089,15 @@ impl<A: ShellApp> ApplicationHandler<UserEvent> for Shell<A> {
             }
             _ => {}
         }
+    }
+
+    /// (iOS: the app resigned active. Desktops never send it.)
+    fn suspended(&mut self, _el: &ActiveEventLoop) {
+        self.app.deactivated();
+    }
+
+    fn exiting(&mut self, _el: &ActiveEventLoop) {
+        self.app.ending();
     }
 
     fn device_event(&mut self, _el: &ActiveEventLoop, _id: winit::event::DeviceId, event: winit::event::DeviceEvent) {

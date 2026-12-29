@@ -88,9 +88,19 @@ fn video_encoders(codec: &str) -> &'static [Candidate] {
     }
 }
 
+/// How the video encoder was opened, to open it again just so.
+struct Opened {
+    settings: EncoderSettings,
+    name: &'static str,
+    device: Option<sys::AVHWDeviceType>,
+    opts: &'static [(&'static str, &'static str)],
+}
+
 pub struct FfEncoder {
     oc: *mut sys::AVFormatContext,
+    /// Its `ctx` is null while suspended.
     video: Stream,
+    opened: Option<Opened>,
     audio: Option<Stream>,
     sws: *mut sys::SwsContext,
     pkt: *mut sys::AVPacket,
@@ -122,6 +132,7 @@ impl FfEncoder {
             let mut enc = FfEncoder {
                 oc,
                 video: Stream { ctx: ptr::null_mut(), st: ptr::null_mut(), hw_frames: ptr::null_mut(), sw_pix: sys::AVPixelFormat::AV_PIX_FMT_NV12 },
+                opened: None,
                 audio: None,
                 sws: {
                     // The RGB → YUV conversion of each frame, threaded too.
@@ -150,7 +161,10 @@ impl FfEncoder {
         for &(name, device, opts) in video_encoders(&s.video_codec) {
             for &pix in pixel_formats(name, s.profile.as_deref()) {
                 match unsafe { self.try_video(s, name, device, opts, pix) } {
-                    Ok(st) => return Ok(st),
+                    Ok(st) => {
+                        self.opened = Some(Opened { settings: s.clone(), name, device, opts });
+                        return Ok(st);
+                    }
                     Err(e) => tried.push(format!("{name} ({pix:?}): {e}")),
                 }
             }
@@ -167,6 +181,30 @@ impl FfEncoder {
         opts: &[(&str, &str)],
         sw_pix: sys::AVPixelFormat,
     ) -> Result<Stream, String> {
+        unsafe {
+            let (mut ctx, mut hw_frames) = self.open_video(s, name, device, opts, sw_pix)?;
+            let st = sys::avformat_new_stream(self.oc, ptr::null());
+            let r = sys::avcodec_parameters_from_context((*st).codecpar, ctx);
+            if r < 0 {
+                sys::av_buffer_unref(&mut hw_frames);
+                sys::avcodec_free_context(&mut ctx);
+                return Err(format!("video parameters: {}", err(r)));
+            }
+            (*st).time_base = (*ctx).time_base;
+            (*st).avg_frame_rate = (*ctx).framerate;
+            Ok(Stream { ctx, st, hw_frames, sw_pix })
+        }
+    }
+
+    /// Open encoder `name`: its context, and its pool of GPU frames if any.
+    unsafe fn open_video(
+        &self,
+        s: &EncoderSettings,
+        name: &str,
+        device: Option<sys::AVHWDeviceType>,
+        opts: &[(&str, &str)],
+        sw_pix: sys::AVPixelFormat,
+    ) -> Result<(*mut sys::AVCodecContext, *mut sys::AVBufferRef), String> {
         let cname = CString::new(name).unwrap();
         let codec = unsafe { sys::avcodec_find_encoder_by_name(cname.as_ptr()) };
         if codec.is_null() {
@@ -235,17 +273,31 @@ impl FfEncoder {
                 sys::avcodec_free_context(&mut ctx);
                 return Err(err(r));
             }
-            let st = sys::avformat_new_stream(self.oc, ptr::null());
-            let r = sys::avcodec_parameters_from_context((*st).codecpar, ctx);
-            if r < 0 {
+            Ok((ctx, hw_frames))
+        }
+    }
+
+    /// After [`Encoder::suspend`]: the same encoder again, writing on into
+    /// the same stream.
+    unsafe fn resume(&mut self) -> Result<(), MediaError> {
+        let o = self.opened.as_ref().expect("opened before");
+        unsafe {
+            let (mut ctx, mut hw_frames) = self
+                .open_video(&o.settings, o.name, o.device, o.opts, self.video.sw_pix)
+                .map_err(|e| MediaError::Other(format!("{} did not start again: {e}", o.name)))?;
+            // The file's header describes the first encoder's stream; this
+            // one's must read the same or players could not decode it.
+            let par = (*self.video.st).codecpar;
+            let bytes = |p: *const u8, n: c_int| if p.is_null() { &[][..] } else { std::slice::from_raw_parts(p, n as usize) };
+            if bytes((*par).extradata, (*par).extradata_size) != bytes((*ctx).extradata, (*ctx).extradata_size) {
                 sys::av_buffer_unref(&mut hw_frames);
                 sys::avcodec_free_context(&mut ctx);
-                return Err(format!("video parameters: {}", err(r)));
+                return Err(MediaError::Other(format!("{} came back with a different stream format", o.name)));
             }
-            (*st).time_base = (*ctx).time_base;
-            (*st).avg_frame_rate = (*ctx).framerate;
-            Ok(Stream { ctx, st, hw_frames, sw_pix })
+            self.video.ctx = ctx;
+            self.video.hw_frames = hw_frames;
         }
+        Ok(())
     }
 
     unsafe fn add_audio(&mut self, s: &EncoderSettings) -> Result<Stream, MediaError> {
@@ -335,6 +387,9 @@ impl Encoder for FfEncoder {
             PixelFormat::Rgba16 => sys::AVPixelFormat::AV_PIX_FMT_RGBA64LE,
             _ => return Err(MediaError::Unsupported("export frames must be RGBA8 or RGBA16".into())),
         };
+        if self.video.ctx.is_null() {
+            unsafe { self.resume()? };
+        }
         unsafe {
             let ctx = self.video.ctx;
             let mut src = sys::av_frame_alloc();
@@ -396,6 +451,22 @@ impl Encoder for FfEncoder {
         Ok(())
     }
 
+    fn suspend(&mut self) -> Result<(), MediaError> {
+        unsafe {
+            let ctx = self.video.ctx;
+            // Encoders on the CPU just wait.
+            if ctx.is_null() || (*(*ctx).codec).capabilities & (sys::AV_CODEC_CAP_HARDWARE | sys::AV_CODEC_CAP_HYBRID) as c_int == 0 {
+                return Ok(());
+            }
+            if self.frames > 0 {
+                self.send(false, ptr::null())?;
+            }
+            sys::avcodec_free_context(&mut self.video.ctx);
+            sys::av_buffer_unref(&mut self.video.hw_frames);
+        }
+        Ok(())
+    }
+
     fn finish(mut self: Box<Self>) -> Result<(), MediaError> {
         unsafe {
             if let Some(a) = &self.audio {
@@ -406,7 +477,9 @@ impl Encoder for FfEncoder {
                 }
                 self.send(true, ptr::null())?;
             }
-            self.send(false, ptr::null())?;
+            if !self.video.ctx.is_null() {
+                self.send(false, ptr::null())?;
+            }
             check(sys::av_write_trailer(self.oc), "write trailer")?;
             self.finished = true;
         }

@@ -477,6 +477,38 @@ fn jobs_panel_lists_the_queue() {
 
 /// The title bar as the editor draws it: the window buttons it draws
 /// itself (Windows, Linux), and room left for the OS's (macOS).
+/// Unsaved work left by earlier sessions is asked about at the start;
+/// restoring it opens it, unsaved.
+#[test]
+fn recovery_is_offered_at_the_start() {
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("look_recover");
+    let _ = std::fs::remove_dir_all(&dir);
+    let engine = |name: &str| {
+        let mut e = Engine::new(platform_headless::platform(&dir, Arc::new(platform_headless::NoMedia)));
+        e.new_project(name);
+        e.enable_recovery();
+        e
+    };
+    for (name, saved) in [("Holiday in Kerala", true), ("Untitled", false)] {
+        let mut e = engine(name);
+        if saved {
+            e.save_as(MediaRef(format!("file:{}", dir.join("k.veproj").display()))).unwrap();
+        }
+        let seq = e.snapshot().active().unwrap().id;
+        e.execute(Command::SetMarks { owner: ve_engine::MarksOwner::Sequence(seq), marks: Marks { in_point: Some(Time::from_seconds(1)), ..Default::default() } }).unwrap();
+        assert!(e.autosave().unwrap());
+    }
+    let mut app = EditorUi::new(engine("New").spawn(Arc::new(|| {})), false);
+    assert_eq!(app.view.dialog, Some(ve_ui::Dialog::Recover { delete: None }));
+    render(&mut app, 1280, 800, "recover", |_| {});
+    app.view.dialog = Some(ve_ui::Dialog::Recover { delete: Some(1) });
+    render(&mut app, 1280, 800, "recover_delete", |_| {});
+    let i = app.engine.recoverable().iter().position(|r| r.0 == "Holiday in Kerala").unwrap();
+    app.engine.recover(i);
+    wait(&app.engine, |c| c.snapshot().name == "Holiday in Kerala");
+    assert!(app.engine.published().dirty && app.engine.published().file.is_some());
+}
+
 #[test]
 fn title_bars() {
     let mut app = editor();

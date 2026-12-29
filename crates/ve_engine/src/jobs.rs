@@ -13,6 +13,10 @@
 //! - **Playback first.** While the editor plays, the running job is held
 //!   (between frames), so a background export never makes playback stutter;
 //!   it carries on when playback stops. The engine says when it plays.
+//! - **In the background** (iPadOS), where the OS allows no GPU work, the
+//!   running export parks at a frame and goes on when the app is back —
+//!   unless the OS lets it run on ([`ve_ports::LongTask`], asked for while
+//!   there is work).
 //! - Each job renders the project — and the plugins — as they were when it
 //!   was queued, as an export queue does: later edits change later exports.
 
@@ -22,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use ve_model::{AssetId, MediaRef, Snapshot};
 use ve_plugin_host::Registry;
-use ve_ports::Platform;
+use ve_ports::{LongTask, Platform};
 
 use crate::export::{ExportPreset, ExportState};
 
@@ -141,10 +145,113 @@ struct Inner {
 pub struct Jobs {
     inner: Arc<(Mutex<Inner>, Condvar)>,
     playing: Arc<AtomicBool>,
+    away: Arc<Away>,
     waker: Arc<Mutex<Option<crate::Waker>>>,
 }
 
+/// The app in the background, and the OS's leave to work there.
+#[derive(Default)]
+struct Away {
+    /// The app is off screen.
+    on: AtomicBool,
+    /// The OS lets the work run on regardless.
+    allowed: AtomicBool,
+    task: Mutex<Option<Box<dyn LongTask>>>,
+    /// The first job the task covers: its progress counts from there.
+    first: std::sync::atomic::AtomicU64,
+}
+
+impl Away {
+    fn suspends(&self) -> bool {
+        self.on.load(Ordering::SeqCst) && !self.allowed.load(Ordering::SeqCst)
+    }
+}
+
+/// How long the running export may take to leave the GPU when the OS takes
+/// back its leave to use it in the background.
+const LEAVE_GPU: Duration = Duration::from_secs(3);
+
 impl Jobs {
+    /// The app left the screen (or is back) on a platform that suspends it.
+    pub fn set_away(&self, on: bool) {
+        self.away.on.store(on, Ordering::SeqCst);
+        self.apply_away();
+        // Back in front with work to do: ask again, if the leave ran out.
+        let ctx = {
+            let g = self.inner.0.lock().unwrap();
+            if g.running && !on { g.ctx.clone() } else { None }
+        };
+        if let Some(ctx) = ctx {
+            self.ask_to_run_on(&ctx);
+        }
+    }
+
+    /// Suspend the exports under way, or let them go on.
+    fn apply_away(&self) {
+        let g = self.inner.0.lock().unwrap();
+        // (Under the lock: an export starting now sees the same.)
+        let on = self.away.suspends();
+        for x in g.entries.iter().filter_map(|e| e.export.as_ref()) {
+            x.set_suspended(on);
+        }
+    }
+
+    /// Wait until no suspended export is on the GPU any more. False if one
+    /// still was by `until`.
+    pub fn wait_parked(&self, until: Instant) -> bool {
+        let running: Vec<_> = self.inner.0.lock().unwrap().entries.iter().filter_map(|e| e.export.clone()).collect();
+        running.iter().all(|x| x.wait_parked(until))
+    }
+
+    /// Whether leaving the app now would stop the running job until it is
+    /// back, on a platform that suspends apps.
+    pub fn stops_in_background(&self) -> bool {
+        !self.away.allowed.load(Ordering::SeqCst)
+    }
+
+    /// Ask the OS to let the queue run on in the background. The answer
+    /// comes later, on any thread.
+    fn ask_to_run_on(&self, ctx: &JobContext) {
+        let mut task = self.away.task.lock().unwrap();
+        if task.is_some() || self.away.on.load(Ordering::SeqCst) {
+            return;
+        }
+        let me = self.clone();
+        let next = self.list().into_iter().find(|j| !j.state.finished());
+        self.away.first.store(next.as_ref().map_or(0, |j| j.id), Ordering::Relaxed);
+        let detail = next.map(|j| j.title).unwrap_or_default();
+        *task = ctx.platform.system.begin_long_task(
+            "Exporting",
+            &detail,
+            Arc::new(move |allowed| {
+                me.away.allowed.store(allowed, Ordering::SeqCst);
+                me.apply_away();
+                if !allowed {
+                    me.wait_parked(Instant::now() + LEAVE_GPU);
+                    // (Not here, inside its own callback.)
+                    let me = me.clone();
+                    std::thread::spawn(move || me.away.task.lock().unwrap().take());
+                }
+                me.changed(&mut me.inner.0.lock().unwrap());
+            }),
+        );
+    }
+
+    /// Tell the OS how far the queue is.
+    fn report_progress(&self) {
+        // Never waits: a frame's progress is not worth it.
+        let Ok(task) = self.away.task.try_lock() else { return };
+        let Some(task) = task.as_ref() else { return };
+        let Ok(g) = self.inner.0.try_lock() else { return };
+        let (mut done, mut all) = (0.0, 0.0f32);
+        let first = self.away.first.load(Ordering::Relaxed);
+        for e in g.entries.iter().filter(|e| e.info.id >= first && matches!(e.info.state, JobState::Queued | JobState::Running | JobState::Held | JobState::Done)) {
+            all += 1.0;
+            done += if e.info.state == JobState::Done { 1.0 } else { e.export.as_ref().map_or(0.0, |x| x.progress()) };
+        }
+        task.progress(done / all.max(1.0));
+    }
+
     /// Called on every change (a job added, started, paused, finished…),
     /// so a UI that sleeps when idle wakes to show it.
     pub fn set_waker(&self, w: crate::Waker) {
@@ -352,8 +459,18 @@ impl Jobs {
                 // Race to idle: no work, no thread.
                 g.running = false;
                 self.changed(&mut g);
+                drop(g);
+                self.away.allowed.store(false, Ordering::SeqCst);
+                self.away.task.lock().unwrap().take();
                 return;
             };
+            drop(g);
+            self.ask_to_run_on(&ctx);
+            g = m.lock().unwrap();
+            // (Cancelled or paused while asking: look again.)
+            if g.entries.get(i).is_none_or(|e| e.info.state != JobState::Queued || e.paused) {
+                continue;
+            }
             let held = self.playing.load(Ordering::Relaxed);
             g.current = next.map(|i| g.entries[i].info.id);
             let e = &mut g.entries[i];
@@ -404,6 +521,9 @@ impl Jobs {
             // gated. From here on pause, hold and cancel reach it directly.
             x.set_paused(e.paused);
             x.set_held(self.playing.load(Ordering::Relaxed));
+            x.set_suspended(self.away.suspends());
+            let me = self.clone();
+            x.on_progress(move || me.report_progress());
             e.export = Some(x.clone());
         }
         let (me, attach) = (self.clone(), ctx.attach.clone());

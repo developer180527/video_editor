@@ -420,3 +420,121 @@ fn voice_over_records_onto_the_armed_track() {
     assert_eq!(info.audio.len(), 1);
     assert_eq!(info.audio[0].channels, 1);
 }
+
+fn autosaves(dir: &std::path::Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir.join("data/Autosave")).map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
+    v.sort();
+    v
+}
+
+/// A session that ends without saving leaves its work to the next one:
+/// unsaved, still belonging to its file, gone from the folder once saved.
+/// A running editor's is never offered.
+#[test]
+fn unsaved_work_is_recovered_after_a_crash() {
+    let dir = tmp("recover");
+    let file = MediaRef(format!("file:{}", dir.join("Film.veproj").display()));
+    let mut e = engine(&dir);
+    e.enable_recovery();
+    add_generator_clip(&mut e, 0, 2);
+    e.save_as(file.clone()).unwrap();
+    let saved = e.snapshot();
+    add_generator_clip(&mut e, 5, 2);
+    assert!(e.autosave().unwrap());
+    let lost = e.snapshot();
+
+    let mut next = engine(&dir);
+    assert!(next.recoverable().is_empty(), "its editor still runs");
+    drop(e); // a crash: nothing saved, nothing tidied
+    let mut found = next.recoverable();
+    assert_eq!(found.len(), 1);
+    assert_eq!((found[0].name.as_str(), &found[0].file), ("Test", &Some(file.clone())));
+    assert!(found[0].saved.is_some());
+    assert!(engine(&dir).recoverable().is_empty(), "offered by one editor at a time");
+
+    next.recover(found.remove(0)).unwrap();
+    assert_eq!(*next.snapshot(), *lost);
+    assert!(next.is_dirty(), "recovered is not saved");
+    assert_eq!(next.file(), Some(&file));
+    // It crashes again before anything is saved: still there.
+    drop(next);
+    let mut last = engine(&dir);
+    let r = last.recoverable().remove(0);
+    last.recover(r).unwrap();
+    let mut check = engine(&dir);
+    check.open(file.clone()).unwrap();
+    assert_eq!(*check.snapshot(), *saved, "the file itself is untouched until saved");
+    last.save_as(file.clone()).unwrap();
+    check.open(file).unwrap();
+    assert_eq!(*check.snapshot(), *lost);
+    assert!(!autosaves(&dir).iter().any(|f| !f.ends_with(".lock")), "{:?}", autosaves(&dir));
+}
+
+/// Damaged work is reported and kept; discarded work is gone. An autosave
+/// from before there were notes beside them is found by its name.
+#[test]
+fn recovery_copes_with_damage_and_old_autosaves() {
+    let dir = tmp("recover_old");
+    let folder = dir.join("data/Autosave");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join(format!("Old One.{}.veproj", SequenceId::new())), b"{ cut sho").unwrap();
+    std::fs::write(folder.join("notes.txt"), b"not ours").unwrap();
+    std::fs::write(folder.join(".x.veproj.1.tmp"), b"half").unwrap();
+    let mut e = engine(&dir);
+    let mut found = e.recoverable();
+    assert_eq!(found.iter().map(|r| (r.name.as_str(), r.file.is_none())).collect::<Vec<_>>(), [("Old One", true)]);
+    let before = e.snapshot();
+    assert!(e.recover(found.remove(0)).is_err());
+    assert_eq!(*e.snapshot(), *before, "what was open stays open");
+    let again = e.recoverable().remove(0);
+    e.discard(again).unwrap();
+    assert_eq!(autosaves(&dir), [".x.veproj.1.tmp", "notes.txt"]);
+}
+
+/// The app's own ways of ending: quitting, another project opened over
+/// unsaved work, and iPadOS suspending it. Tools leave nothing.
+#[test]
+fn leaving_the_app_keeps_unsaved_work() {
+    let dir = tmp("recover_quit");
+    let start = |keep: bool| {
+        let mut e = engine(&dir);
+        if keep {
+            e.enable_recovery();
+        }
+        add_generator_clip(&mut e, 0, 2);
+        e.spawn(Arc::new(|| {}))
+    };
+    drop(start(false));
+    assert!(autosaves(&dir).is_empty(), "a tool's work is its own");
+    let client = start(true);
+    assert!(client.recoverable().is_empty());
+    client.backgrounded();
+    assert_eq!(autosaves(&dir).len(), 3, "project, note and lock: {:?}", autosaves(&dir));
+    client.foregrounded();
+    drop(client);
+    assert_eq!(autosaves(&dir).len(), 2, "let go of on quitting: {:?}", autosaves(&dir));
+    let client = start(true);
+    assert_eq!(client.recoverable().len(), 1);
+    client.new_project("Another"); // over unsaved work
+    client.recover(0);
+    assert!(client.recoverable().is_empty());
+    client.shut_down();
+    drop(client);
+    assert_eq!(engine(&dir).recoverable().len(), 2, "both the recovered one and the one closed");
+}
+
+/// Nothing announces a crash: work is on disk seconds after the last edit.
+#[test]
+fn edits_are_autosaved_once_the_editor_is_left_alone() {
+    let dir = tmp("recover_quiet");
+    let mut e = engine(&dir);
+    e.enable_recovery();
+    add_generator_clip(&mut e, 0, 2);
+    let client = e.spawn(Arc::new(|| {}));
+    let start = std::time::Instant::now();
+    while !autosaves(&dir).iter().any(|f| f.ends_with(".veproj")) {
+        assert!(start.elapsed().as_secs() < 30, "never autosaved");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(client.published().dirty, "autosaved is not saved");
+}

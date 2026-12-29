@@ -1893,6 +1893,7 @@ name = "platform_ios"
 version = "0.1.0"
 dependencies = [
  "audio_cpal",
+ "block2 0.5.1",
  "objc2 0.5.3",
  "platform_headless",
  "ve_model",

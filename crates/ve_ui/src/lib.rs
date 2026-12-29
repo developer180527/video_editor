@@ -348,6 +348,8 @@ impl EditorUi {
         if touch {
             dock.config.floating_mode = FloatingMode::InApp;
         }
+        // Work an earlier session did not save: asked about first.
+        let dialog = (!engine.recoverable().is_empty()).then_some(features::Dialog::Recover { delete: None });
         EditorUi {
             engine,
             view: View {
@@ -372,7 +374,7 @@ impl EditorUi {
                 closed: HashSet::new(),
                 param_edit: None,
                 proxies: false,
-                dialog: None,
+                dialog,
                 selected_transition: None,
                 selected_marker: None,
                 transition_frames: None,
@@ -648,6 +650,7 @@ impl EditorUi {
     /// The app is back on screen after the background (iPadOS): new decoder
     /// sessions, and the monitors drawn again (GPU work given there was refused).
     pub fn foregrounded(&mut self) {
+        self.engine.foregrounded();
         self.engine.video().reopen();
         self.monitor_key = None;
         self.source_key = None;

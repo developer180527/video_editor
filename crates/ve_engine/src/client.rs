@@ -20,7 +20,11 @@ use ve_time::Time;
 
 use crate::{Command, Engine, Event, PluginRegistry};
 
-/// How often unsaved changes are written to the autosave file.
+/// Unsaved changes are autosaved once the editor has been left alone this
+/// long, and at the latest [`AUTOSAVE_EVERY`] after the last time. Soon,
+/// because the end may come unannounced: iPadOS does not even say when the
+/// user turns to another window.
+const AUTOSAVE_QUIET: std::time::Duration = std::time::Duration::from_secs(3);
 const AUTOSAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Called by the engine thread after it publishes, so a sleeping UI wakes.
@@ -72,6 +76,12 @@ enum Request {
     Relink(ve_model::AssetId, String),
     PreviewTrack(ve_model::TrackId, Option<(f32, f32)>),
     SetSource(ve_model::AssetId),
+    Recover(crate::Recoverable),
+    Discard(crate::Recoverable),
+    /// Autosave now, and say when done.
+    Autosave(mpsc::Sender<()>),
+    /// The app is ending: keep unsaved work, let go, and say when done.
+    Quit(mpsc::Sender<()>),
     /// The monitors exactly as the client switched them.
     Viewer(crate::Viewer, Transport, Transport, u64),
 }
@@ -86,7 +96,13 @@ pub struct EngineClient {
     watch: Mutex<Watchdog>,
     recording: Mutex<Option<crate::record::Recording>>,
     jobs: crate::Jobs,
+    /// Unsaved work from earlier sessions, until recovered or discarded.
+    recoverable: Mutex<Vec<crate::Recoverable>>,
 }
+
+/// How long leaving or ending the app may wait for the engine and the
+/// running export. iPadOS allows about five seconds.
+const LEAVE: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// A voice-over in progress, as the UI shows it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -142,6 +158,7 @@ impl Engine {
         let (tx, rx) = mpsc::channel::<Request>();
         let (etx, events) = mpsc::channel::<Event>();
         let shared = Arc::new(Mutex::new(publish(&self, None)));
+        let recoverable = Mutex::new(if self.recovery { self.recoverable() } else { Vec::new() });
         let video = self.video().clone();
         let platform = self.platform().clone();
         video.set_waker(waker.clone());
@@ -181,13 +198,14 @@ impl Engine {
                 // takes a moment, and the clock should not change basis mid-play.
                 self.prepare_audio();
                 flush(&mut self, None, adopted);
-                // Ends when the client is dropped. Unsaved changes are
-                // autosaved at most AUTOSAVE_EVERY after they were made; with
-                // none, it sleeps until asked (race to idle — no timer).
+                // Ends when the client is dropped. With nothing to autosave
+                // it sleeps until asked (race to idle — no timer).
                 let mut last_autosave = std::time::Instant::now();
+                // A project so large that saving it is work waits longer.
+                let mut quiet = AUTOSAVE_QUIET;
                 loop {
-                    let req = if self.needs_autosave() {
-                        match rx.recv_timeout(AUTOSAVE_EVERY.saturating_sub(last_autosave.elapsed())) {
+                    let req = if self.recovery && self.needs_autosave() {
+                        match rx.recv_timeout(quiet.min(AUTOSAVE_EVERY.saturating_sub(last_autosave.elapsed()))) {
                             Ok(r) => Some(r),
                             Err(mpsc::RecvTimeoutError::Timeout) => None,
                             Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -198,13 +216,17 @@ impl Engine {
                             Err(_) => break,
                         }
                     };
-                    if last_autosave.elapsed() >= AUTOSAVE_EVERY {
+                    if req.is_none() || last_autosave.elapsed() >= AUTOSAVE_EVERY {
                         last_autosave = std::time::Instant::now();
-                        if let Err(err) = self.autosave() {
-                            let _ = etx.send(Event::Error(format!("Autosave failed: {err}")));
-                        }
+                        self.keep_unsaved();
+                        quiet = AUTOSAVE_QUIET.max(last_autosave.elapsed() * 50);
                     }
-                    let Some(req) = req else { continue };
+                    let Some(req) = req else {
+                        for ev in self.drain_events() {
+                            let _ = etx.send(ev);
+                        }
+                        continue;
+                    };
                     match req {
                         Request::Execute(c) => {
                             if let Err(err) = self.execute(c) {
@@ -248,6 +270,28 @@ impl Engine {
                                 let _ = etx.send(Event::Error(format!("Open failed: {err}")));
                             }
                         }
+                        Request::Recover(r) => {
+                            let name = r.name.clone();
+                            if let Err(err) = self.recover(r) {
+                                let _ = etx.send(Event::Error(format!("Could not restore {name}: {err}")));
+                            }
+                        }
+                        Request::Discard(r) => {
+                            if let Err(err) = self.discard(r) {
+                                let _ = etx.send(Event::Error(err.to_string()));
+                            }
+                        }
+                        Request::Autosave(done) => {
+                            self.keep_unsaved();
+                            last_autosave = std::time::Instant::now();
+                            let _ = done.send(());
+                        }
+                        Request::Quit(done) => {
+                            self.keep_unsaved();
+                            self.end_session();
+                            let _ = done.send(());
+                            break;
+                        }
                         Request::Transport(t, rev) => {
                             adopted = adopted.max(rev);
                             self.adopt_transport(t)
@@ -278,7 +322,7 @@ impl Engine {
                 }
             })
             .expect("engine thread");
-        EngineClient { platform, video, stills, tx, shared, events, watch: Mutex::new(Watchdog::default()), recording: Mutex::new(None), jobs }
+        EngineClient { platform, video, stills, tx, shared, events, watch: Mutex::new(Watchdog::default()), recording: Mutex::new(None), jobs, recoverable }
     }
 }
 
@@ -394,6 +438,80 @@ impl EngineClient {
 
     pub fn open(&self, from: MediaRef) {
         self.send(Request::Open(from));
+    }
+
+    /// Unsaved work from earlier sessions: (name, belongs to a saved file,
+    /// when it was autosaved), newest first. Its index names it below.
+    pub fn recoverable(&self) -> Vec<(String, bool, Option<std::time::SystemTime>)> {
+        self.recoverable.lock().unwrap().iter().map(|r| (r.name.clone(), r.file.is_some(), r.saved)).collect()
+    }
+
+    /// Open the `i`-th recoverable project, unsaved changes and all.
+    pub fn recover(&self, i: usize) {
+        let mut g = self.recoverable.lock().unwrap();
+        if i < g.len() {
+            self.send(Request::Recover(g.remove(i)));
+        }
+    }
+
+    /// Delete the `i`-th recoverable project for good.
+    pub fn discard_recoverable(&self, i: usize) {
+        let mut g = self.recoverable.lock().unwrap();
+        if i < g.len() {
+            self.send(Request::Discard(g.remove(i)));
+        }
+    }
+
+    /// Decide later: they are offered again at the next start.
+    pub fn keep_recoverable(&self) {
+        self.recoverable.lock().unwrap().clear();
+    }
+
+    /// Autosave now, on the engine's thread, if there is anything to.
+    pub fn keep_unsaved(&self) {
+        self.send(Request::Autosave(mpsc::channel().0));
+    }
+
+    /// The app is leaving the screen on a platform that suspends it: when
+    /// this returns, unsaved work is on disk and the running export has
+    /// stopped at a frame, with nothing of it on the GPU or in an encoder
+    /// (unless the OS lets it run on).
+    pub fn backgrounded(&self) {
+        // Time to finish, should the wait below not be enough.
+        let extra = self.platform.system.begin_background_task("Saving");
+        let until = std::time::Instant::now() + LEAVE;
+        // Playback stops with the app; it must not hold back an export.
+        if self.jobs.active() && self.is_playing() {
+            self.stop();
+        }
+        let (tx, saved) = mpsc::channel();
+        self.send(Request::Autosave(tx));
+        self.jobs.set_away(true);
+        let parked = self.jobs.wait_parked(until);
+        let saved_now = saved.recv_timeout(until.saturating_duration_since(std::time::Instant::now())).is_ok();
+        if let (Some(extra), false) = (extra, parked && saved_now) {
+            let jobs = self.jobs.clone();
+            std::thread::spawn(move || {
+                let until = std::time::Instant::now() + 5 * LEAVE;
+                if !saved_now {
+                    let _ = saved.recv_timeout(5 * LEAVE);
+                }
+                jobs.wait_parked(until);
+                drop(extra);
+            });
+        }
+    }
+
+    /// The app is on screen again: the export goes on where it stopped.
+    pub fn foregrounded(&self) {
+        self.jobs.set_away(false);
+    }
+
+    /// The app is ending: when this returns, unsaved work is on disk.
+    pub fn shut_down(&self) {
+        let (tx, done) = mpsc::channel();
+        self.send(Request::Quit(tx));
+        let _ = done.recv_timeout(LEAVE);
     }
 
     fn clocks(&self, p: &Published) -> Clocks {
@@ -610,5 +728,11 @@ impl EngineClient {
 
     pub fn drain_events(&self) -> Vec<Event> {
         self.events.try_iter().collect()
+    }
+}
+
+impl Drop for EngineClient {
+    fn drop(&mut self) {
+        self.shut_down();
     }
 }

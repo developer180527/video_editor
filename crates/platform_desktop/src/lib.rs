@@ -33,6 +33,11 @@ impl System for DesktopSystem {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    fn keep_awake(&self, reason: &str) -> Option<Box<dyn BackgroundTask>> {
+        awake::hold(reason)
+    }
+
     fn monotonic(&self) -> Duration {
         self.start.elapsed()
     }
@@ -271,3 +276,46 @@ pub fn platform(media: Arc<dyn MediaBackend>, linked: Vec<fn() -> Box<dyn Native
         processes: Some(Arc::new(DesktopProcesses)),
     }
 }
+/// A power assertion: the Mac does not idle-sleep (its display may), and
+/// App Nap leaves the app alone.
+#[cfg(target_os = "macos")]
+mod awake {
+    use std::ffi::{c_char, c_void, CString};
+
+    type CFStringRef = *const c_void;
+
+    #[link(name = "IOKit", kind = "framework")]
+    extern "C" {
+        fn IOPMAssertionCreateWithName(kind: CFStringRef, level: u32, name: CFStringRef, id: *mut u32) -> i32;
+        fn IOPMAssertionRelease(id: u32) -> i32;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFStringCreateWithCString(alloc: *const c_void, s: *const c_char, encoding: u32) -> CFStringRef;
+        fn CFRelease(o: *const c_void);
+    }
+    const UTF8: u32 = 0x0800_0100;
+    const ON: u32 = 255;
+
+    struct Held(u32);
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            unsafe { IOPMAssertionRelease(self.0) };
+        }
+    }
+
+    pub fn hold(reason: &str) -> Option<Box<dyn ve_ports::BackgroundTask>> {
+        let reason = CString::new(reason).ok()?;
+        unsafe {
+            let kind = CFStringCreateWithCString(std::ptr::null(), c"PreventUserIdleSystemSleep".as_ptr(), UTF8);
+            let name = CFStringCreateWithCString(std::ptr::null(), reason.as_ptr(), UTF8);
+            let mut id = 0;
+            let r = IOPMAssertionCreateWithName(kind, ON, name, &mut id);
+            CFRelease(kind);
+            CFRelease(name);
+            (r == 0).then(|| Box::new(Held(id)) as Box<dyn ve_ports::BackgroundTask>)
+        }
+    }
+}
+

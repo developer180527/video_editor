@@ -515,3 +515,66 @@ fn a_job_cancelled_as_it_starts_makes_nothing() {
         assert!(!dir.join(&name).exists(), "a cancelled export left {name}");
     }
 }
+
+/// The app sent to the background again and again during an export
+/// (iPadOS): each time it stops at a frame, off the GPU and out of the
+/// encoder, makes no progress until the app is back, and the finished file
+/// has every frame, in time, looking as if nothing had happened.
+#[test]
+fn an_export_survives_the_background() {
+    use ve_ports::{MediaBackend, Resolved};
+    let Some((client, dir, gpu)) = queue_setup("jobs_away") else { return eprintln!("skipped: no ffmpeg CLI or GPU") };
+    let out = |n: &str| MediaRef(format!("file:{}", dir.join(n).display()));
+    let job = |id| client.jobs().list().into_iter().find(|j| j.id == id).unwrap();
+    client.enable_jobs(gpu, None);
+    // A hardware encoder where there is one: that is what the OS takes away.
+    let mut preset = ExportPreset::H264Mp4;
+    let mut whole = client.queue_export(preset, out("whole.mp4"));
+    wait_idle(client.jobs());
+    if let JobState::Failed(why) = job(whole).state {
+        eprintln!("ProRes instead: {why}");
+        preset = ExportPreset::ProResProxy;
+        whole = client.queue_export(preset, out("whole.mp4"));
+        wait_idle(client.jobs());
+    }
+    assert_eq!(job(whole).state, JobState::Done);
+
+    let cut = client.queue_export(preset, out("cut.mp4"));
+    let mut stops = 0;
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !job(cut).state.finished() {
+        assert!(std::time::Instant::now() < deadline, "stuck at {:?}", job(cut));
+        client.backgrounded();
+        assert!(client.jobs().wait_parked(std::time::Instant::now() + Duration::from_secs(20)));
+        let at = job(cut);
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(job(cut).progress, at.progress, "nothing is done in the background");
+        if at.progress > 0.0 && at.progress < 1.0 {
+            stops += 1;
+        }
+        client.foregrounded();
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    assert_eq!(job(cut).state, JobState::Done);
+    assert!(stops >= 2, "stopped part-way {stops} times");
+
+    let frames = |n: &str| {
+        let mut d = media_ffmpeg::Ffmpeg::new().open_video(&Resolved { path: Some(dir.join(n)), guard: Box::new(()) }).unwrap();
+        let mut v = Vec::new();
+        while let Some(f) = d.next_frame().unwrap() {
+            let ve_ports::CpuPlanes { planes, strides } = f.data.cpu().unwrap();
+            // Every 40th line's luma bytes (the high one of 10-bit pairs).
+            let deep = f.format != ve_ports::PixelFormat::Nv12 && f.format != ve_ports::PixelFormat::Yuv420p;
+            let (skip, step, w) = if deep { (1, 2, f.width as usize * 2) } else { (0, 1, f.width as usize) };
+            let luma: Vec<u8> = (0..f.height as usize).step_by(40).flat_map(|y| planes[0][y * strides[0]..][..w].iter().skip(skip).step_by(step * 7).copied().collect::<Vec<_>>()).collect();
+            v.push((f.pts, luma));
+        }
+        v
+    };
+    let (a, b) = (frames("whole.mp4"), frames("cut.mp4"));
+    assert_eq!(a.iter().map(|f| f.0).collect::<Vec<_>>(), b.iter().map(|f| f.0).collect::<Vec<_>>(), "every frame, at its time");
+    for (i, (x, y)) in a.iter().zip(&b).enumerate() {
+        let diff = x.1.iter().zip(&y.1).map(|(p, q)| p.abs_diff(*q) as f64).sum::<f64>() / x.1.len() as f64;
+        assert!(diff < 3.0, "frame {i} differs by {diff:.1} levels");
+    }
+}

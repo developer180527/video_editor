@@ -14,3 +14,4 @@ audio_cpal.workspace = true
 
 [target.'cfg(target_os = "ios")'.dependencies]
 objc2.workspace = true
+block2 = "0.5"

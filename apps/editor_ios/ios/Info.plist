@@ -14,6 +14,9 @@
     <key>UIDeviceFamily</key><array><integer>2</integer></array>
     <!-- Files app access to Documents/, so media can be dropped in. -->
     <key>NSMicrophoneUsageDescription</key><string>Record voice-overs onto audio tracks.</string>
+    <!-- Exports that run on in the background; see crates/platform_ios/src/background.rs. -->
+    <key>BGTaskSchedulerPermittedIdentifiers</key>
+    <array><string>org.ve.videoeditor.export</string></array>
     <key>UIFileSharingEnabled</key><true/>
     <key>LSSupportsOpeningDocumentsInPlace</key><true/>
     <!-- iOS requires the scene lifecycle; see crates/platform_winit/src/ios_scene.rs. -->

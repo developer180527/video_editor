@@ -28,6 +28,12 @@ pub struct Resolved {
     pub guard: Box<dyn Any + Send>,
 }
 
+/// One file in a [`Storage::list`]ing.
+pub struct Listed {
+    pub file: MediaRef,
+    pub modified: Option<std::time::SystemTime>,
+}
+
 /// Where well-known app data lives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Location {
@@ -68,6 +74,19 @@ pub trait Storage: Send + Sync {
     }
     /// A reference to `name` inside a well-known location.
     fn location(&self, loc: Location, name: &str) -> Result<MediaRef, StorageError>;
+    /// The files (not folders) in `folder` of a well-known location. None
+    /// when there is no such folder.
+    fn list(&self, _loc: Location, _folder: &str) -> Result<Vec<Listed>, StorageError> {
+        Ok(Vec::new())
+    }
+    /// Lock the file `r` (made if need be) against other running copies of
+    /// the app, until the guard is dropped or the app ends — however it
+    /// ends. `None`: another copy has it.
+    ///
+    /// The default always grants it, for platforms that run one copy.
+    fn lock(&self, _r: &MediaRef) -> Result<Option<Box<dyn Any + Send>>, StorageError> {
+        Ok(Some(Box::new(())))
+    }
     /// What to show the user.
     fn display_name(&self, r: &MediaRef) -> String;
 }

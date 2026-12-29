@@ -191,6 +191,18 @@ impl ShellApp for App {
         self.ui.foregrounded();
     }
 
+    fn deactivated(&mut self) {
+        self.ui.engine.keep_unsaved();
+    }
+
+    fn backgrounded(&mut self) {
+        self.ui.engine.backgrounded();
+    }
+
+    fn ending(&mut self) {
+        self.ui.engine.shut_down();
+    }
+
     fn menu_action(&mut self, id: u32) {
         if let Some(a) = self.menu_actions.get(id as usize).cloned() {
             self.ui.perform(&a);
@@ -282,6 +294,8 @@ impl DockHost for App {
 /// - `VE_PROFILE_MEDIA=<file>`: import it (a bare name is looked up in the
 ///   app's Documents) and put it on V1/A1 from the start;
 /// - `VE_PROFILE_PLAY=1`: play, looping, from the start;
+/// - `VE_PROFILE_EXPORT=<file>`: export it to the app's Documents as H.264,
+///   printing how far it is twice a second;
 /// - `VE_PROFILE_FPS=1`: print frames built and presented each second.
 pub fn profile_setup(engine: &mut Engine) {
     if let Some(name) = std::env::var_os("VE_PROFILE_MEDIA") {
@@ -305,11 +319,30 @@ pub fn profile_setup(engine: &mut Engine) {
             }
             Err(e) => eprintln!("VE_PROFILE_MEDIA {}: {e}", p.display()),
         }
+    } else {
+        // (What a profile run plays is not work to keep.)
+        engine.enable_recovery();
     }
     if std::env::var_os("VE_PROFILE_PLAY").is_some() {
         engine.set_looping(true);
         engine.play(1.0);
     }
+}
+
+/// `VE_PROFILE_EXPORT`, above.
+fn profile_export(ui: &EditorUi) {
+    let Some(name) = std::env::var_os("VE_PROFILE_EXPORT") else { return };
+    let docs = PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("Documents");
+    let id = ui.engine.queue_export(ve_engine::ExportPreset::H264Mp4, file_ref(&docs.join(name)));
+    let jobs = ui.engine.jobs().clone();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let Some(j) = jobs.list().into_iter().find(|j| j.id == id) else { return };
+        eprintln!("[export] {:?} {:.1}%", j.state, j.progress * 100.0);
+        if j.state.finished() {
+            return;
+        }
+    });
 }
 
 /// `icon_png`: the windows' icon where the OS takes one from the app
@@ -327,6 +360,7 @@ pub fn run(engine: Engine, touch: bool, icon_png: Option<&'static [u8]>) {
     }
     platform_winit::run(cfg, move |waker| {
         let mut ui = EditorUi::new(engine.spawn(waker), touch);
+        profile_export(&ui);
         // Hardware-decoded frames go to the compositor without a copy where
         // the platform can import them.
         ui.set_importer(gpu_import::importer());

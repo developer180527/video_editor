@@ -146,6 +146,12 @@ pub struct ExportState {
     /// the export waits between frames, using nothing.
     paused: AtomicBool,
     held: AtomicBool,
+    /// The app is in the background, where the OS allows it no GPU: the
+    /// export leaves the GPU and the encoder, and is then `parked`.
+    suspended: AtomicBool,
+    parked: AtomicBool,
+    /// Called as frames are done.
+    on_progress: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
     gate: Mutex<()>,
     wake: std::sync::Condvar,
     result: Mutex<Option<Result<(), String>>>,
@@ -169,6 +175,24 @@ impl ExportState {
         self.signal(&self.held, on);
     }
 
+    /// The app went to the background (or came back). See [`Self::wait_parked`].
+    pub fn set_suspended(&self, on: bool) {
+        self.signal(&self.suspended, on);
+    }
+
+    /// Wait until a suspended export has left the GPU and the encoder (or
+    /// has ended). False if it had not by `until`.
+    pub fn wait_parked(&self, until: std::time::Instant) -> bool {
+        let g = self.gate.lock().unwrap();
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        let busy = |_: &mut ()| self.suspended.load(Ordering::Relaxed) && !self.parked.load(Ordering::Relaxed) && self.result().is_none();
+        !self.wake.wait_timeout_while(g, left, busy).unwrap().1.timed_out()
+    }
+
+    pub(crate) fn on_progress(&self, f: impl Fn() + Send + Sync + 'static) {
+        let _ = self.on_progress.set(Box::new(f));
+    }
+
     /// Set a flag the export thread waits on. Under the gate's lock: set
     /// between the waiter's check and its sleep, the wake would be lost and
     /// a resumed export would sleep on for good.
@@ -182,10 +206,34 @@ impl ExportState {
         self.paused.load(Ordering::Relaxed) || self.held.load(Ordering::Relaxed)
     }
 
-    /// Between frames: sleep (no timer) while paused or held.
-    fn gate(&self) {
-        let g = self.gate.lock().unwrap();
-        let _g = self.wake.wait_while(g, |_| self.is_paused() && !self.cancel.load(Ordering::Relaxed)).unwrap();
+    /// Between frames: sleep (no timer) while paused, held or suspended.
+    /// Before it sleeps suspended, `park` lets go of what the OS takes away.
+    /// Returns whether it parked.
+    fn gate(&self, mut park: impl FnMut() -> Result<(), String>) -> Result<bool, String> {
+        let mut parked = false;
+        let mut g = self.gate.lock().unwrap();
+        loop {
+            let suspended = self.suspended.load(Ordering::Relaxed);
+            if self.cancel.load(Ordering::Relaxed) || !(suspended || self.is_paused()) {
+                self.parked.store(false, Ordering::Relaxed);
+                return Ok(parked);
+            }
+            if suspended && !self.parked.load(Ordering::Relaxed) {
+                drop(g);
+                park()?;
+                parked = true;
+                g = self.gate.lock().unwrap();
+                self.parked.store(true, Ordering::Relaxed);
+                self.wake.notify_all();
+                continue; // it may have come back meanwhile
+            }
+            g = self.wake.wait(g).unwrap();
+        }
+    }
+
+    /// Whether the next [`Self::gate`] would sleep.
+    fn must_wait(&self) -> bool {
+        (self.is_paused() || self.suspended.load(Ordering::Relaxed)) && !self.cancel.load(Ordering::Relaxed)
     }
 
     /// Block until the export has finished (or failed, or was cancelled).
@@ -233,6 +281,9 @@ impl ExportState {
             cancel: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             held: AtomicBool::new(false),
+            suspended: AtomicBool::new(false),
+            parked: AtomicBool::new(false),
+            on_progress: Default::default(),
             gate: Mutex::new(()),
             wake: std::sync::Condvar::new(),
             result: Mutex::new(None),
@@ -273,21 +324,24 @@ pub(crate) fn launch(
         .name("ve-export".into())
         .spawn(move || {
             let memory = platform.capabilities().memory_budget as usize;
-            let pool = VideoPool::new(platform.storage.clone(), platform.media.clone(), memory / 8);
-            // Several decoder sessions per source, a span each: a hardware
-            // decoder is limited by the time each frame takes, not by the
-            // hardware. The spans they decode ahead need memory to run side
-            // by side; export is the one thing running, so half the budget.
-            pool.set_lanes(DECODE_LANES, memory / 2);
-            pool.set_gpu_frames(importer.is_some());
+            let gpu_frames = importer.is_some();
+            let decoders = || {
+                let pool = VideoPool::new(platform.storage.clone(), platform.media.clone(), memory / 8);
+                // Several decoder sessions per source, a span each: a hardware
+                // decoder is limited by the time each frame takes, not by the
+                // hardware. The spans they decode ahead need memory to run side
+                // by side; export is the one thing running, so half the budget.
+                pool.set_lanes(DECODE_LANES, memory / 2);
+                pool.set_gpu_frames(gpu_frames);
+                pool
+            };
             // A panic in here (a GPU validation error, a codec bug) must still
             // end the export, or whoever shows its progress waits forever.
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&project, &platform, &registry, &pool, &gpu, preset, &out, &st, importer)))
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&project, &platform, &registry, &decoders, &gpu, preset, &out, &st, importer)))
                 .unwrap_or_else(|p| {
                     let why = p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()));
                     Err(format!("export failed unexpectedly: {}", why.unwrap_or_default()))
                 });
-            drop(pool);
             if r.is_err() || st.cancel.load(Ordering::Relaxed) {
                 // Leave no half-written file behind.
                 if let Ok(res) = platform.storage.resolve_new(&out) {
@@ -312,7 +366,7 @@ fn run(
     project: &Snapshot,
     platform: &Platform,
     registry: &Registry,
-    pool: &Arc<VideoPool>,
+    decoders: &dyn Fn() -> Arc<VideoPool>,
     (device, queue): &(wgpu::Device, wgpu::Queue),
     preset: ExportPreset,
     out: &MediaRef,
@@ -323,7 +377,11 @@ fn run(
     if state.total == 0 {
         return Err("the sequence is empty".into());
     }
-    let _awake = platform.system.begin_background_task("Exporting");
+    // A machine left alone to export must not fall asleep over it; one
+    // whose export is paused may.
+    let keep_awake = || platform.system.keep_awake("Exporting video");
+    let mut awake = keep_awake();
+    let mut pool = Some(decoders());
     let f = &seq.format;
     let settings = EncoderSettings {
         video_codec: preset.codec().into(),
@@ -377,7 +435,23 @@ fn run(
     };
     let mut pending: Option<(ve_render::Readback, Time)> = None;
     for i in 0..state.total {
-        state.gate();
+        if state.must_wait() {
+            drop(awake.take());
+            let parked = state.gate(|| {
+                // Out of the GPU, the decoders and the encoder, with every
+                // frame so far written: the OS takes all three away.
+                pool = None;
+                if let Some((prev, at)) = pending.take() {
+                    encode(&mut *enc, prev, at)?;
+                }
+                enc.suspend().map_err(|e| e.to_string())
+            })?;
+            if parked {
+                pool = Some(decoders());
+            }
+            awake = keep_awake();
+        }
+        let pool = pool.as_ref().expect("decoders");
         if state.cancel.load(Ordering::Relaxed) {
             return Err("cancelled".into());
         }
@@ -403,11 +477,16 @@ fn run(
         mixer.render(project, &seq, t, &mut audio);
         enc.push_audio(AudioBlock { pts: t, sample_rate: SAMPLE_RATE, channels: 2, samples: audio.clone() }).map_err(|e| e.to_string())?;
         state.done.store(i + 1, Ordering::Relaxed);
+        if let Some(f) = state.on_progress.get() {
+            f();
+        }
     }
     if let Some((last, at)) = pending.take() {
         encode(&mut *enc, last, at)?;
     }
-    enc.finish().map_err(|e| e.to_string())
+    let r = enc.finish().map_err(|e| e.to_string());
+    drop(awake);
+    r
 }
 
 #[cfg(test)]
