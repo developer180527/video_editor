@@ -248,6 +248,18 @@ per pixel, once, into a small texture kept until the shape changes (so a still
 mask costs nothing), then puts the picture from before the effect back outside
 it with two blended draws. Masks on Opacity cut out the clip itself.
 
+### D23. Tracking writes keyframes, and would rather be lost than wrong
+`ve_media::Tracker` is pure: brightness in, how a shape moved, turned and grew
+out. It finds the whole shape again roughly, then many details in it to a
+fraction of a pixel, and takes the motion most of them share. Details are
+compared with an anchor frame for as long as they can be found there, so errors
+do not pile up frame by frame; a new anchor must still look like the old one,
+or whatever has covered the subject would be followed instead.
+`ve_engine::Tracking` feeds it on a thread of its own: a clip's file directly,
+or a render of what an adjustment layer or nested clip shows. The result is
+one ordinary edit of the mask's parameters (D22), made against the project as
+it is when tracking ends. It is not a job in the queue: the user waits for it.
+
 ## Phases
 
 | Phase | Done when (on desktop **and** iPad) |

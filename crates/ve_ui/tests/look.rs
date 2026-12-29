@@ -1448,3 +1448,39 @@ fn masks_on_the_monitor() {
     app.engine.undo();
     wait(&app.engine, |_| path(&app).is_none());
 }
+
+/// Tracking from Effect Controls: the row under the mask starts it, and what
+/// cannot be tracked is said, not swallowed. (What it finds is tested on real
+/// video in ve_engine; here there is no media.)
+#[test]
+fn masks_are_tracked_from_effect_controls() {
+    use ve_ui::MaskFocus;
+    let mut app = editor();
+    let clip = clip_on(&app, 0, 0);
+    let mask = Mask::new("Mask 1", MaskShape::Ellipse);
+    let mut c = (*clip).clone();
+    let e = Arc::make_mut(c.effects.iter_mut().find(|e| e.plugin.id == ve_engine::intrinsic::OPACITY).unwrap());
+    for (k, v) in [("center", [960.0, 540.0]), ("size", [600.0, 600.0])] {
+        e.params.insert(mask.param(k), Param::Constant(Value::Vec2(v)));
+    }
+    e.masks.push_back(Arc::new(mask.clone()));
+    let effect = e.id;
+    app.engine.execute(Command::SetClip { clip: Arc::new(c) });
+    wait(&app.engine, |c| c.snapshot().find_clip(clip.id).is_some_and(|(_, _, c)| c.effects.iter().any(|e| !e.masks.is_empty())));
+    app.view.selection = vec![clip.id];
+    app.view.mask = Some(MaskFocus::Mask { clip: clip.id, effect, mask: mask.id });
+    let at = app.dock().find_tab(|t| *t == ve_ui::Tab::EffectControls).unwrap();
+    app.dock_mut().focus_tab(at);
+    render(&mut app, 2000, 1129, "mask-track.png", |_| {});
+    let mut ui = Ui::with_rasterizer(ve_ui::theme(), ve_ui::ui_font(FONT));
+    for _ in 0..4 {
+        frame(&mut ui, &mut app);
+    }
+    let r = ve_engine::TrackRequest { clip: clip.id, effect, mask: mask.id, from: Time::from_seconds(2), backwards: false, method: app.view.track_method };
+    app.engine.track_mask(r.clone()).unwrap();
+    // Its file is not there: over, and said so.
+    wait(&app.engine, |c| c.tracking().is_none());
+    let (of, end, _) = app.engine.tracked().unwrap();
+    assert!(of == r && matches!(&end, ve_engine::TrackEnd::Failed(why) if why.contains("Tikal")), "{end:?}");
+    assert!(app.engine.track_mask(ve_engine::TrackRequest { from: Time::from_seconds(100), ..r }).is_err(), "not on the clip");
+}

@@ -219,6 +219,8 @@ pub struct View {
     pub selected_marker: Option<MarkerId>,
     /// The mask shown on the Program monitor, or being drawn there.
     pub mask: Option<masks::MaskFocus>,
+    /// What of a mask follows when it is tracked.
+    pub track_method: ve_engine::TrackMethod,
     /// A transition's duration, in frames, while it is being dragged.
     pub transition_frames: Option<f32>,
     /// The timeline's open context menu: what it was opened on, and where.
@@ -417,6 +419,7 @@ impl EditorUi {
                 selected_transition: None,
                 selected_marker: None,
                 mask: None,
+                track_method: Default::default(),
                 transition_frames: None,
                 transition_gesture: None,
                 timeline_menu: None,
@@ -1145,6 +1148,7 @@ impl EditorUi {
                     _ => {}
                 }
             }
+            self.tracking_over();
             for msg in self.errors.drain(..) {
                 ui.toast(Toast::error(msg));
             }
@@ -1240,10 +1244,10 @@ impl EditorUi {
             || self.track_db.values().flatten().any(|d| *d > -95.0)
             || !self.thumb_uploads.is_empty())
         .then_some(STEADY);
-        // A job running: a progress bar's worth of looks, four a second.
+        // A job (or a mask's tracking) running: a progress bar's worth of looks, four a second.
         // Queued, paused or held jobs change only when told to (the queue
         // wakes the UI then), so they cost nothing.
-        let jobs = self.engine.jobs().running().then_some(0.25);
+        let jobs = (self.engine.jobs().running() || self.engine.tracking().is_some()).then_some(0.25);
         // While playing, everything else (meters, late frames) rides along
         // with the picture's frames rather than adding its own.
         playing.or(steady).or(jobs)

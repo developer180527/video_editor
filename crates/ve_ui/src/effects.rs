@@ -173,6 +173,8 @@ fn tree(ui: &mut Ui, app: &mut EditorUi, clip: &Arc<Clip>, video: bool) {
                 for (i, m) in e.masks.iter().enumerate() {
                     let (_, s) = row(ui, ("mask", m.id), 22.0, |ui| crate::masks::mask_row(ui, app, clip, e, i, m), |ui| lane(ui, span, None));
                     seek = seek.or(s);
+                    let (_, s) = row(ui, ("mask-track", m.id), 22.0, |ui| crate::masks::track_row(ui, app, clip, e, m), |ui| lane(ui, span, None));
+                    seek = seek.or(s);
                     for p in crate::masks::params(m) {
                         seek = seek.or(param_row(ui, app, clip, e, &p, clip_time, span));
                     }

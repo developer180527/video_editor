@@ -739,3 +739,142 @@ fn luts_do_what_their_files_say() {
         near(shot(&e), [0.2, 0.5, 0.8]);
     }
 }
+
+/// A mask follows a moving, turning picture through a real file — either
+/// way, from the middle — as one undoable edit; and the same on an
+/// adjustment layer and a nested sequence, where the picture is rendered.
+#[test]
+fn masks_follow_what_they_cover() {
+    // A small picture that crosses a plain one in two seconds, turning a
+    // quarter meanwhile.
+    let scene = "testsrc2=size=100x100:rate=25,loop=loop=-1:size=1,setpts=round(N/25/TB),format=rgba,rotate=PI/4*t:c=black@0:ow=142:oh=142[o];\
+                 gradients=size=640x360:rate=25:duration=2:c0=0x305040:c1=0x604030:speed=0.00001[b];[b][o]overlay=x=60+100*t:y=60+50*t:eval=frame";
+    let Some(file) = generated("track_src.mov", &["-f", "lavfi", "-i", scene, "-t", "2", "-c:v", "mpeg4", "-q:v", "2", "-pix_fmt", "yuv420p"]) else { return eprintln!("skipped: no ffmpeg CLI") };
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("track");
+    let mut e = Engine::new(platform_headless::platform(&dir, Arc::new(media_ffmpeg::Ffmpeg::new())));
+    e.new_project("t");
+    let asset = e.import(file.to_str().unwrap()).unwrap();
+    let snap = e.snapshot();
+    let seq = snap.active().unwrap().clone();
+    let two = Time::from_seconds(2);
+    // Where the small picture's middle is, `t` seconds in.
+    let truth = |t: f64| [60.0 + 71.0 + 100.0 * t, 60.0 + 71.0 + 50.0 * t];
+    let masked = |mut c: Clip, t: f64, k: f64| {
+        let m = Mask::new("m", MaskShape::Ellipse);
+        let fx = Arc::make_mut(c.effects.iter_mut().find(|e| e.plugin.id == intrinsic::OPACITY).unwrap());
+        for (n, v) in [("center", truth(t)), ("size", [110.0; 2])] {
+            fx.params.insert(m.param(n), Param::Constant(Value::Vec2(v.map(|v| v * k))));
+        }
+        fx.masks.push_back(Arc::new(m.clone()));
+        let fx = fx.id;
+        (Arc::new(c), fx, m)
+    };
+    let (clip, fx, mask) = masked(make_clip(e.plugins(), &seq.format, &snap.assets[&asset], TrackKind::Video, two, None), 1.0, 1.0);
+    e.execute(edit::overwrite(&snap, seq.id, Time::ZERO, &[(seq.tracks[0].id, clip.clone())]).unwrap()).unwrap();
+    let client = e.spawn(Arc::new(|| {}));
+    let over = |client: &EngineClient| {
+        let since = std::time::Instant::now();
+        loop {
+            if let Some(r) = client.tracked() {
+                return r;
+            }
+            assert!(since.elapsed() < Duration::from_secs(90), "tracking stalled at {:?}", client.tracking().map(|t| t.progress()));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let until = |f: &dyn Fn() -> bool| {
+        let since = std::time::Instant::now();
+        while !f() {
+            assert!(since.elapsed() < Duration::from_secs(5), "{:?}", client.drain_events());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let place = |client: &EngineClient, clip: ClipId, fx: EffectId, m: &Mask, t: f64| {
+        let snap = client.snapshot();
+        let c = snap.find_clip(clip).unwrap().2.clone();
+        let e = c.effects.iter().find(|e| e.id == fx).unwrap().clone();
+        m.place(|k| e.params.get(k).map(|p| p.value_at(Time::from_seconds_f64(t))))
+    };
+    let track = |clip: ClipId, effect, mask: &Mask, backwards| TrackRequest { clip, effect, mask: mask.id, from: Time::from_seconds(1), backwards, method: TrackMethod::All };
+    let (half, end) = (Time::from_seconds(1).to_frame(seq.format.rate) + 1, two.to_frame(seq.format.rate));
+    // On every frame the sequence shows, to within a pixel and a degree of
+    // what the file shows then.
+    let rate = seq.format.rate;
+    let check = |client: &EngineClient, clip: ClipId, fx, m: &Mask, frames: std::ops::Range<i64>, k: f64| {
+        for i in frames {
+            let at = rate.frame_to_time(i);
+            let t = ((at.as_seconds_f64() * 25.0 + 1e-6).floor() / 25.0).min(49.0 / 25.0);
+            let (p, w) = (place(client, clip, fx, m, at.as_seconds_f64()), truth(t));
+            let off = (p.center[0] - w[0] * k).hypot(p.center[1] - w[1] * k) / k;
+            assert!(off < 1.0, "frame {i}: {off:.2} px off: {p:?}");
+            assert!((p.rotation - 45.0 * (t - 1.0)).abs() < 1.0, "frame {i}: {p:?}");
+            assert!((p.size[0] / k / 110.0 - 1.0).abs() < 0.02, "frame {i}: {p:?}");
+        }
+    };
+    client.track_mask(track(clip.id, fx, &mask, false)).unwrap();
+    assert!(client.track_mask(track(clip.id, fx, &mask, true)).is_err(), "one at a time");
+    assert_eq!(over(&client).1, TrackEnd::Done);
+    check(&client, clip.id, fx, &mask, half..end, 1.0);
+    assert_eq!(place(&client, clip.id, fx, &mask, 0.0).center, truth(1.0), "nothing before");
+    client.track_mask(track(clip.id, fx, &mask, true)).unwrap();
+    assert_eq!(over(&client).1, TrackEnd::Done);
+    check(&client, clip.id, fx, &mask, 0..end, 1.0);
+    // One undo each.
+    assert_eq!(client.published().undo_label.as_deref(), Some("Track Mask"));
+    client.undo();
+    client.undo();
+    until(&|| place(&client, clip.id, fx, &mask, 1.8).center == truth(1.0));
+    // Leaving the app ends it, and what it had found by then is kept.
+    client.track_mask(track(clip.id, fx, &mask, false)).unwrap();
+    until(&|| client.tracking().is_none_or(|t| t.progress() > 0.1));
+    client.backgrounded();
+    let (_, how, last) = over(&client);
+    assert!(matches!(how, TrackEnd::Stopped | TrackEnd::Done) && last.is_some_and(|t| t > Time::from_seconds(1)), "{how:?} {last:?}");
+    client.foregrounded();
+    check(&client, clip.id, fx, &mask, half..last.unwrap().to_frame(rate) + 1, 1.0);
+    // Nothing to hold on to in the plain background.
+    let mut plain = (*clip).clone();
+    let f = Arc::make_mut(plain.effects.iter_mut().find(|e| e.id == fx).unwrap());
+    f.params.insert(mask.param("center"), Param::Constant(Value::Vec2([560.0, 60.0])));
+    client.execute(ve_engine::Command::SetClip { clip: Arc::new(plain) });
+    until(&|| place(&client, clip.id, fx, &mask, 1.0).center == [560.0, 60.0]);
+    client.track_mask(track(clip.id, fx, &mask, false)).unwrap();
+    assert!(matches!(over(&client).1, TrackEnd::Failed(why) if why.contains("too little detail")));
+
+    // Rendered: an adjustment layer over it, in the sequence's pixels (the
+    // clip fills it: ×3).
+    if std::env::var_os("VE_NO_GPU").is_some() {
+        return eprintln!("skipped: VE_NO_GPU");
+    }
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { force_fallback_adapter: std::env::var_os("VE_GPU_FALLBACK").is_some(), ..Default::default() })) else { return eprintln!("skipped: no GPU") };
+    client.enable_jobs(pollster::block_on(adapter.request_device(&Default::default())).unwrap(), None);
+    let snap = client.snapshot();
+    let plugins = client.plugins();
+    let (layer, fx, mask) = masked(make_generator_clip(&plugins, &seq.format, &intrinsic::plugin_ref(intrinsic::ADJUSTMENT), two).unwrap(), 1.0, 3.0);
+    let upper = seq.tracks.iter().filter(|t| t.kind == TrackKind::Video).nth(1).unwrap().id;
+    client.execute(edit::overwrite(&snap, seq.id, Time::ZERO, &[(upper, layer.clone())]).unwrap());
+    until(&|| client.snapshot().find_clip(layer.id).is_some());
+    // (Undone above, the clip under it has its mask in the wrong place: off.)
+    let mut under = (*client.snapshot().find_clip(clip.id).unwrap().2.clone()).clone();
+    Arc::make_mut(under.effects.iter_mut().find(|e| !e.masks.is_empty()).unwrap()).masks.clear();
+    client.execute(ve_engine::Command::SetClip { clip: Arc::new(under) });
+    until(&|| client.snapshot().find_clip(clip.id).unwrap().2.effects.iter().all(|e| e.masks.is_empty()));
+    client.track_mask(track(layer.id, fx, &mask, false)).unwrap();
+    assert_eq!(over(&client).1, TrackEnd::Done);
+    check(&client, layer.id, fx, &mask, half..end, 3.0);
+
+    // And all of it nested, followed as one clip.
+    let make = |s: &Sequence, k, l| {
+        let c = make_sequence_clip(&plugins, &seq.format, s, k, l);
+        if k == TrackKind::Video { (*masked(c, 1.0, 3.0).0).clone() } else { c }
+    };
+    client.execute(edit::nest(&client.snapshot(), seq.id, &[clip.id, layer.id], "Nest", make).unwrap());
+    until(&|| client.snapshot().find_clip(layer.id).is_none());
+    let snap = client.snapshot();
+    let nest = snap.active().unwrap().tracks.iter().flat_map(|t| t.clips.iter()).find(|c| c.effects.iter().any(|e| !e.masks.is_empty())).unwrap().clone();
+    let fx = nest.effects.iter().find(|e| !e.masks.is_empty()).unwrap();
+    client.track_mask(track(nest.id, fx.id, &fx.masks[0], true)).unwrap();
+    assert_eq!(over(&client).1, TrackEnd::Done);
+    check(&client, nest.id, fx.id, &fx.masks[0], 0..half, 3.0);
+}

@@ -24,9 +24,10 @@ mod lut;
 mod proxy;
 mod record;
 mod recovery;
+mod track;
 mod viewer;
 
-pub use client::{EngineClient, Published, RecordingStatus, Waker};
+pub use client::{EngineClient, Published, RecordingStatus, TrackResult, Waker};
 pub use clips::{clips_for_asset, default_value, make_clip, make_generator_clip, make_sequence_clip};
 pub use ve_command::edit;
 pub use ve_command::captions as caption_edit;
@@ -50,6 +51,7 @@ pub use export::{ExportCaptions, ExportPreset, ExportState};
 pub use jobs::{JobContext, JobId, JobInfo, JobKind, JobState, Jobs};
 pub use proxy::proxy_size;
 pub use recovery::Recoverable;
+pub use track::{TrackEnd, TrackMethod, TrackRequest, Tracking};
 pub use ve_media::{Levels, Loudness, Meters, Stills, Thumb, PEAKS_PER_SECOND};
 
 use std::sync::Arc;

@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use libgui::*;
-use ve_engine::{intrinsic, Command, EffectInfo, ParamInfo, ParamKind};
+use ve_engine::{intrinsic, Command, EffectInfo, ParamInfo, ParamKind, TrackEnd, TrackMethod, TrackRequest};
 use ve_model::*;
 use ve_render::Motion;
 
@@ -117,6 +117,66 @@ impl EditorUi {
         });
         self.run(Command::Batch { label: "Delete Mask".into(), commands: vec![cmd] });
     }
+}
+
+impl EditorUi {
+    /// Have mask `m` follow what it covers from the playhead on (or back).
+    fn track_mask(&mut self, clip: &Clip, effect: EffectId, m: &Mask, backwards: bool) {
+        self.engine.stop();
+        self.view.mask = Some(MaskFocus::Mask { clip: clip.id, effect, mask: m.id });
+        let request = TrackRequest { clip: clip.id, effect, mask: m.id, from: self.playhead, backwards, method: self.view.track_method };
+        if let Err(why) = self.engine.track_mask(request) {
+            self.errors.push(why);
+        }
+    }
+
+    /// Say how a mask's tracking ended, once it has: where it was lost, the
+    /// playhead goes, for the mask to be put right and tracked on from there.
+    pub(crate) fn tracking_over(&mut self) {
+        let Some((_, end, last)) = self.engine.tracked() else { return };
+        if let (TrackEnd::Lost | TrackEnd::Stopped, Some(t)) = (&end, last) {
+            self.seek(t);
+        }
+        match end {
+            TrackEnd::Done => self.notes.push("The mask is tracked.".into()),
+            TrackEnd::Stopped => {}
+            TrackEnd::Lost => self.notes.push("The mask was followed up to here, then lost. Go on to where it can be seen again, put the mask over it, and track on.".into()),
+            TrackEnd::Failed(why) => self.errors.push(why),
+        }
+    }
+}
+
+/// A mask's tracking: which way, what of it follows; or how far it is.
+pub(crate) fn track_row(ui: &mut Ui, app: &mut EditorUi, clip: &Clip, e: &Effect, m: &Mask) {
+    let t = ui.theme.clone();
+    let now = app.engine.tracking();
+    let line = Layout::row().width(Size::Grow(1.0)).height(Size::Fixed(20.0)).padding(Insets::xy(22.0, 0.0)).gap(6.0).align(Align::Start, Align::Center);
+    ui.container(line, Frame::none(), |ui| {
+        ui.text_with("Track", t.metrics.font_size, t.palette.text_muted);
+        if let Some(now) = now.as_ref().filter(|n| n.request.mask == m.id) {
+            ui.container(Layout::row().width(Size::Grow(1.0)).height(Size::Fixed(18.0)).align(Align::Start, Align::Center), Frame::none(), |ui| {
+                ui.progress("", Some(now.progress()));
+            });
+            let r = ui.button_keyed(("mask-track-stop", m.id), "Stop");
+            ui.tooltip(&r, "Stop here, and keep what has been tracked");
+            if r.clicked {
+                now.stop();
+            }
+            return;
+        }
+        for (backwards, label, tip) in [(true, "Backward", "Follow what is inside the mask from the playhead back to the start of the clip"), (false, "Forward", "Follow what is inside the mask from the playhead to the end of the clip")] {
+            let r = ui.button_keyed(("mask-track", m.id, backwards), label);
+            ui.tooltip(&r, tip);
+            if r.clicked {
+                app.track_mask(clip, e.id, m, backwards);
+            }
+        }
+        let mut method = TrackMethod::ALL.iter().position(|x| *x == app.view.track_method).unwrap_or(0);
+        ui.container(Layout::row().width(Size::Fixed(176.0)).height(Size::Fixed(18.0)), Frame::none(), |ui| {
+            ui.combo(&format!("mask-track-{}", m.id), &mut method, &TrackMethod::ALL.map(|m| m.label()));
+        });
+        app.view.track_method = TrackMethod::ALL[method.min(2)];
+    });
 }
 
 /// The buttons that give effect `e` a mask.

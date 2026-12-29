@@ -77,6 +77,7 @@ enum Request {
     Transport(Transport, u64),
     Looping(bool),
     AttachProxy(ve_model::AssetId, String),
+    Tracked(Arc<crate::Tracking>),
     Relink(ve_model::AssetId, String),
     PreviewTrack(ve_model::TrackId, Option<(f32, f32)>),
     SetSource(ve_model::AssetId),
@@ -100,9 +101,21 @@ pub struct EngineClient {
     watch: Mutex<Watchdog>,
     recording: Mutex<Option<crate::record::Recording>>,
     jobs: crate::Jobs,
+    tracking: Arc<Mutex<Tracks>>,
     /// Unsaved work from earlier sessions, until recovered or discarded.
     recoverable: Mutex<Vec<crate::Recoverable>>,
 }
+
+/// The mask being tracked, and how the last one ended.
+#[derive(Default)]
+struct Tracks {
+    now: Option<Arc<crate::Tracking>>,
+    ended: Option<TrackResult>,
+}
+
+/// A mask's tracking, over: whose, how, and the last moment (sequence time)
+/// it was followed to.
+pub type TrackResult = (crate::TrackRequest, crate::TrackEnd, Option<Time>);
 
 /// How long leaving or ending the app may wait for the engine and the
 /// running export. iPadOS allows about five seconds.
@@ -175,6 +188,8 @@ impl Engine {
         let jobs = crate::Jobs::default();
         jobs.set_waker(waker.clone());
         let hold = jobs.clone();
+        let tracking = Arc::new(Mutex::new(Tracks::default()));
+        let tracks = tracking.clone();
         std::thread::Builder::new()
             .name("ve-engine".into())
             .spawn(move || {
@@ -327,6 +342,22 @@ impl Engine {
                                 let _ = etx.send(Event::Error(format!("{path}: {err}")));
                             }
                         }
+                        Request::Tracked(t) => {
+                            let (mut end, last) = t.end();
+                            match t.edit(&self.snapshot()) {
+                                Ok(Some(edit)) => {
+                                    if let Err(err) = self.execute(edit) {
+                                        end = crate::TrackEnd::Failed(err.to_string());
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(why) => end = crate::TrackEnd::Failed(why),
+                            }
+                            flush(&mut self, None, adopted);
+                            let mut g = tracks.lock().unwrap();
+                            g.now = None;
+                            g.ended = Some((t.request.clone(), end, last));
+                        }
                         Request::Relink(asset, path) => {
                             if let Err(err) = self.relink(asset, &path) {
                                 let _ = etx.send(Event::Error(format!("{path}: {err}")));
@@ -337,7 +368,7 @@ impl Engine {
                 }
             })
             .expect("engine thread");
-        EngineClient { platform, video, stills, tx, shared, events, watch: Mutex::new(Watchdog::default()), recording: Mutex::new(None), jobs, recoverable }
+        EngineClient { platform, video, stills, tx, shared, events, watch: Mutex::new(Watchdog::default()), recording: Mutex::new(None), jobs, tracking, recoverable }
     }
 }
 
@@ -514,7 +545,12 @@ impl EngineClient {
         let (tx, saved) = mpsc::channel();
         self.send(Request::Autosave(tx));
         self.jobs.set_away(true);
-        let parked = self.jobs.wait_parked(until);
+        // A tracking ends here, with what it has.
+        let tracking = self.tracking();
+        if let Some(t) = &tracking {
+            t.stop();
+        }
+        let parked = self.jobs.wait_parked(until) && tracking.is_none_or(|t| t.wait_over(until));
         let saved_now = saved.recv_timeout(until.saturating_duration_since(std::time::Instant::now())).is_ok();
         if let (Some(extra), false) = (extra, parked && saved_now) {
             let jobs = self.jobs.clone();
@@ -536,6 +572,9 @@ impl EngineClient {
 
     /// The app is ending: when this returns, unsaved work is on disk.
     pub fn shut_down(&self) {
+        if let Some(t) = self.tracking() {
+            t.stop();
+        }
         let (tx, done) = mpsc::channel();
         self.send(Request::Quit(tx));
         let _ = done.recv_timeout(LEAVE);
@@ -757,6 +796,34 @@ impl EngineClient {
                 Some(self.jobs.add(a.name.clone(), format!("{height}p proxy"), crate::JobKind::Proxy { project: snap.clone(), plugins: plugins.clone(), asset: id, height }))
             })
             .collect()
+    }
+
+    /// Have a mask follow what it covers, in the background; what it finds
+    /// becomes one edit when it is over. One at a time. `Err`: it cannot, and
+    /// why.
+    pub fn track_mask(&self, request: crate::TrackRequest) -> Result<(), String> {
+        let mut g = self.tracking.lock().unwrap();
+        if g.now.is_some() {
+            return Err("Another mask is being tracked.".into());
+        }
+        let p = self.published();
+        let tx = self.tx.clone();
+        let done = move |t| {
+            let _ = tx.send(Request::Tracked(t));
+        };
+        g.ended = None;
+        g.now = Some(crate::Tracking::start(p.snapshot, p.plugins, self.platform.clone(), self.jobs.context(), request, done)?);
+        Ok(())
+    }
+
+    /// The mask being tracked.
+    pub fn tracking(&self) -> Option<Arc<crate::Tracking>> {
+        self.tracking.lock().unwrap().now.clone()
+    }
+
+    /// How the last tracking ended, once.
+    pub fn tracked(&self) -> Option<TrackResult> {
+        self.tracking.lock().unwrap().ended.take()
     }
 
     pub fn drain_events(&self) -> Vec<Event> {

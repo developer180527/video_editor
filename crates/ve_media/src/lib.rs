@@ -14,6 +14,7 @@ mod loudness;
 mod mixer;
 mod playback;
 mod stills;
+mod track;
 mod video;
 #[cfg(test)]
 mod fakes;
@@ -23,6 +24,7 @@ pub use stills::{Stills, Thumb, PEAKS_PER_SECOND};
 pub use loudness::{Loudness, LoudnessMeter};
 pub use mixer::{db_to_gain, Levels, Mixer, TrackMix};
 pub use playback::{Meters, Playback};
+pub use track::{Luma, LumaReader, Moved, Tracker};
 pub use video::{Lookup, VideoPool};
 
 use std::sync::Arc;

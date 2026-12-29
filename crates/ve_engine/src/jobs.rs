@@ -269,6 +269,10 @@ impl Jobs {
         self.kick(g);
     }
 
+    pub(crate) fn context(&self) -> Option<JobContext> {
+        self.inner.0.lock().unwrap().ctx.clone()
+    }
+
     pub fn has_context(&self) -> bool {
         self.inner.0.lock().unwrap().ctx.is_some()
     }
